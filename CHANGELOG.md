@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+## [0.2.41] - 2026-11-29
+
+### Changed
+- **BroHub pages are never tracked.** BroHub 0.3.0 merged its tools into one gem, and its controllers are now named `BroHub::*` (`BroHub::Apm::*` for the DeadBro section, plus `BroHub::Safe::*`, `BroHub::Env::*`, `BroHub::Cache::*` and the hub's own pages). The built-in exclusion only covered the old `DeadBroHub::*` names, so the hub's pages showed up as the app's endpoints. Every `BroHub::*` controller is now excluded built-in, ahead of the remote-managed `excluded_controllers` list, and `DeadBroHub::*` still is.
+
 ## [0.2.40] - 2026-11-23
 
 ### Added

@@ -292,9 +292,10 @@ module DeadBro
     # remote-managed and replaced wholesale whenever settings arrive, so a default put
     # in it would be wiped on the first response; this is checked ahead of it instead.
     #
-    # DeadBroHub is the dead_bro_hub gem's BroHub section: every page fetches from
-    # DeadBro, so tracking it would feed DeadBro's own reads back in as the app's traffic.
-    BUILT_IN_EXCLUDED_CONTROLLER_PREFIXES = ["DeadBroHub::"].freeze
+    # BroHub (the bro_hub gem) is an admin dashboard mounted in the app. Its pages are not the
+    # app's own traffic, and its DeadBro section fetches from DeadBro, so tracking it would feed
+    # DeadBro's own reads back in. DeadBroHub is the same section from the older dead_bro_hub gem.
+    BUILT_IN_EXCLUDED_CONTROLLER_PREFIXES = ["BroHub::", "DeadBroHub::"].freeze
 
     def excluded_controller?(controller_name, action_name = nil)
       name = controller_name.to_s
