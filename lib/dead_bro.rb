@@ -6,6 +6,7 @@ module DeadBro
   autoload :Configuration, "dead_bro/configuration"
   autoload :Client, "dead_bro/client"
   autoload :Dispatcher, "dead_bro/dispatcher"
+  autoload :FdPressure, "dead_bro/fd_pressure"
   autoload :CircuitBreaker, "dead_bro/circuit_breaker"
   autoload :Collectors, "dead_bro/collectors"
   autoload :Subscriber, "dead_bro/subscriber"

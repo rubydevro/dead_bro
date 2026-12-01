@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+## [0.2.42] - 2026-12-01
+
+### Fixed
+- **An upload to DeadBro could spin forever at 100% CPU.** If the descriptor number of an upload's socket was closed and handed to another file while the upload waited for a response, Net::HTTP's read loop never ended: each wait for data returned at once, so `read_timeout`, which limits each wait rather than the whole response, never fired. The dispatcher thread then held a core and the GVL until the process restarted. Each upload now has an overall deadline of `open_timeout + read_timeout + 15` seconds. The deadline covers only the POST to DeadBro, so requests and jobs that take longer than that are tracked as before.
+- **A stuck dispatcher worker is replaced.** A worker still on one job after 120 seconds is killed and a new one started, so uploads keep going even if a job outlives its deadline. `DeadBro::Dispatcher.instance.stuck_count` counts the replacements.
+
+### Changed
+- **No uploads near the open-file limit.** While the process has 90% or more of its open-file limit (`ulimit -n`) in use, DeadBro skips its uploads instead of opening sockets the app needs. The check runs at most every 5 seconds. Where the open descriptors or the limit can't be read, uploads go out as before.
+
 ## [0.2.41] - 2026-11-29
 
 ### Changed

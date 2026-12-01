@@ -7,6 +7,14 @@ require "timeout"
 
 module DeadBro
   class Client
+    # Added to open_timeout + read_timeout to give an upload its overall
+    # deadline. read_timeout limits each wait for data, not the upload as a
+    # whole: if the socket's descriptor number ends up pointing at a regular
+    # file, every wait returns at once and Net::HTTP's read loop never ends.
+    # The padding leaves room for a large payload (a super sample) on a slow
+    # link. It bounds only the POST to DeadBro, never the request being tracked.
+    UPLOAD_DEADLINE_PADDING_SECONDS = 15
+
     def initialize(configuration = DeadBro.configuration)
       @configuration = configuration
       @circuit_breaker = create_circuit_breaker
@@ -65,6 +73,7 @@ module DeadBro
         # applied before the first collection tick.
         json = serialize(body)
         return unless json
+        return if DeadBro::FdPressure.high?
 
         uri = URI.parse(metrics_endpoint_url)
         http = Net::HTTP.new(uri.host, uri.port)
@@ -151,6 +160,8 @@ module DeadBro
     def dispatch_request(url:, body:, event_name:, apply_settings: false, json: nil)
       json ||= serialize(body)
       return unless json
+      # Don't open a socket for ourselves while the host is short of files.
+      return if DeadBro::FdPressure.high?
 
       uri = URI.parse(url)
       http = Net::HTTP.new(uri.host, uri.port)
@@ -197,7 +208,7 @@ module DeadBro
     end
 
     def perform_request(http, request, event_name:, apply_settings: false)
-      response = http.request(request)
+      response = Timeout.timeout(upload_deadline_seconds) { http.request(request) }
 
       if response
         if @circuit_breaker && @configuration.circuit_breaker_enabled
@@ -232,6 +243,10 @@ module DeadBro
     rescue
       @circuit_breaker&.record_failure if @configuration.circuit_breaker_enabled
       nil
+    end
+
+    def upload_deadline_seconds
+      @configuration.open_timeout.to_f + @configuration.read_timeout.to_f + UPLOAD_DEADLINE_PADDING_SECONDS
     end
 
     def apply_settings_from_response(response)
