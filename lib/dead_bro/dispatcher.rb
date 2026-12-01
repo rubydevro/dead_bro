@@ -10,6 +10,11 @@ module DeadBro
     DEFAULT_QUEUE_SIZE = 500
     DEFAULT_WORKERS = 2
     SHUTDOWN = Object.new
+    # A worker still on one job after this long is killed and replaced. Each
+    # upload already has its own deadline (Client::UPLOAD_DEADLINE_PADDING_SECONDS);
+    # this is the backstop for a job that outlives it anyway.
+    STUCK_JOB_SECONDS = 120
+    JOB_STARTED_AT = :dead_bro_job_started_at
 
     class << self
       def instance
@@ -33,6 +38,7 @@ module DeadBro
       @worker_count = workers
       @mutex = Mutex.new
       @dropped = 0
+      @stuck = 0
       @shutting_down = false
       boot_workers(Process.pid)
       install_at_exit_hook
@@ -65,6 +71,11 @@ module DeadBro
       @mutex.synchronize { @dropped }
     end
 
+    # Workers killed and replaced because a job ran past STUCK_JOB_SECONDS.
+    def stuck_count
+      @mutex.synchronize { @stuck }
+    end
+
     def shutdown
       return if @shutting_down
       @shutting_down = true
@@ -88,26 +99,59 @@ module DeadBro
     def boot_workers(pid)
       @pid = pid
       @queue = SizedQueue.new(@queue_size)
-      @workers = Array.new(@worker_count) do
-        t = Thread.new { run }
-        begin
-          t.name = "dead_bro-dispatcher"
-        rescue
+      @workers = Array.new(@worker_count) { start_worker }
+    end
+
+    def start_worker
+      t = Thread.new { run }
+      begin
+        t.name = "dead_bro-dispatcher"
+      rescue
+      end
+      t.abort_on_exception = false
+      t
+    end
+
+    # Runs on every dispatch, so it doubles as the watchdog: a worker stuck on
+    # one job is noticed the next time the host sends anything.
+    def ensure_workers_alive!
+      return if pool_healthy?
+
+      @mutex.synchronize do
+        return if pool_healthy?
+
+        if @pid != Process.pid || @workers.nil?
+          # Post-fork (new PID) — bring up a fresh pool.
+          boot_workers(Process.pid)
+        else
+          @workers = @workers.map do |t|
+            if !t.alive?
+              start_worker
+            elsif stuck?(t)
+              @stuck += 1
+              begin
+                t.kill
+              rescue
+              end
+              start_worker
+            else
+              t
+            end
+          end
         end
-        t.abort_on_exception = false
-        t
+        @shutting_down = false
       end
     end
 
-    def ensure_workers_alive!
-      return if @pid == Process.pid && @workers && @workers.all?(&:alive?)
+    def pool_healthy?
+      @pid == Process.pid && @workers && @workers.all? { |t| t.alive? && !stuck?(t) }
+    end
 
-      @mutex.synchronize do
-        return if @pid == Process.pid && @workers && @workers.all?(&:alive?)
-        # Post-fork (new PID) or a worker died — bring up a fresh pool.
-        boot_workers(Process.pid)
-        @shutting_down = false
-      end
+    def stuck?(thread)
+      started_at = thread.thread_variable_get(JOB_STARTED_AT)
+      return false unless started_at
+
+      Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at > STUCK_JOB_SECONDS
     end
 
     def install_at_exit_hook
@@ -120,9 +164,12 @@ module DeadBro
         job = @queue.pop
         break if job.equal?(SHUTDOWN)
         begin
+          Thread.current.thread_variable_set(JOB_STARTED_AT, Process.clock_gettime(Process::CLOCK_MONOTONIC))
           job.call
         rescue
           # Never let a job crash the worker.
+        ensure
+          Thread.current.thread_variable_set(JOB_STARTED_AT, nil)
         end
       end
     end
