@@ -6,6 +6,7 @@ module DeadBro
   autoload :Configuration, "dead_bro/configuration"
   autoload :Client, "dead_bro/client"
   autoload :Dispatcher, "dead_bro/dispatcher"
+  autoload :FdPressure, "dead_bro/fd_pressure"
   autoload :CircuitBreaker, "dead_bro/circuit_breaker"
   autoload :Collectors, "dead_bro/collectors"
   autoload :Subscriber, "dead_bro/subscriber"
@@ -31,6 +32,7 @@ module DeadBro
   autoload :Logger, "dead_bro/logger"
   autoload :WatchTracker, "dead_bro/watch_tracker"
   autoload :SpanTracker, "dead_bro/span_tracker"
+  autoload :SuperSample, "dead_bro/super_sample"
   autoload :MiddlewareProbe, "dead_bro/middleware_probe"
   autoload :Sanitizer, "dead_bro/sanitizer"
   begin

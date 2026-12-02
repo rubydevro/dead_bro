@@ -524,6 +524,35 @@ RSpec.describe DeadBro do
       expect(config.excluded_controller?("UsersController")).to be false
     end
 
+    it "never tracks the dead_bro_hub pages, whatever the exclusion list says" do
+      config = DeadBro::Configuration.new
+
+      expect(config.excluded_controller?("DeadBroHub::OverviewController", "show")).to be true
+      expect(config.excluded_controller?("DeadBroHub::ErrorsController")).to be true
+      expect(config.excluded_controller?("DeadBroHubby::Thing")).to be false
+
+      # Remote settings replace the whole list; the built-in exclusion must survive that.
+      config.apply_remote_settings("excluded_controllers" => [])
+      expect(config.excluded_controller?("DeadBroHub::QueriesController", "index")).to be true
+      expect(config.excluded_controller?("UsersController", "index")).to be false
+    end
+
+    it "never tracks any BroHub page, whatever the exclusion list says" do
+      config = DeadBro::Configuration.new
+
+      expect(config.excluded_controller?("BroHub::HomeController", "index")).to be true
+      expect(config.excluded_controller?("BroHub::AuditEventsController", "index")).to be true
+      expect(config.excluded_controller?("BroHub::Apm::EndpointsController", "index")).to be true
+      expect(config.excluded_controller?("BroHub::Safe::SessionsController", "show")).to be true
+      expect(config.excluded_controller?("BroHub::Env::ProposalsController")).to be true
+      expect(config.excluded_controller?("BroHub::Cache::KeysController", "index")).to be true
+      expect(config.excluded_controller?("BroHubby::Thing", "index")).to be false
+      expect(config.excluded_controller?("Admin::BroHub::Thing", "index")).to be false
+
+      config.apply_remote_settings("excluded_controllers" => [])
+      expect(config.excluded_controller?("BroHub::Apm::OverviewController", "show")).to be true
+    end
+
     it "excludes specified controller#action pairs" do
       config = DeadBro::Configuration.new
       config.excluded_controllers = [

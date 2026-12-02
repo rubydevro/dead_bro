@@ -7,6 +7,14 @@ require "timeout"
 
 module DeadBro
   class Client
+    # Added to open_timeout + read_timeout to give an upload its overall
+    # deadline. read_timeout limits each wait for data, not the upload as a
+    # whole: if the socket's descriptor number ends up pointing at a regular
+    # file, every wait returns at once and Net::HTTP's read loop never ends.
+    # The padding leaves room for a large payload (a super sample) on a slow
+    # link. It bounds only the POST to DeadBro, never the request being tracked.
+    UPLOAD_DEADLINE_PADDING_SECONDS = 15
+
     def initialize(configuration = DeadBro.configuration)
       @configuration = configuration
       @circuit_breaker = create_circuit_breaker
@@ -27,11 +35,26 @@ module DeadBro
       return if circuit_open?
 
       payload = truncate_payload_for_request(payload)
-      body = {event: event_name, payload: payload, sent_at: Time.now.utc.iso8601, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
+      body = metric_body(event_name, payload)
+      json = nil
+
+      # A super sample over the byte ceiling goes out with the usual limits,
+      # still marked, so the backend counts it and stops asking for more.
+      if payload.is_a?(Hash) && payload[:super_sample]
+        json = serialize(body)
+        return unless json
+
+        if json.bytesize > DeadBro::SuperSample::MAX_PAYLOAD_BYTES
+          payload = truncate_payload_for_request(payload, factor: 1).merge(super_sample_capped: true)
+          body = metric_body(event_name, payload)
+          json = nil
+        end
+      end
 
       dispatch_request(
         url: metrics_endpoint_url,
         body: body,
+        json: json,
         event_name: event_name,
         apply_settings: true
       )
@@ -50,6 +73,7 @@ module DeadBro
         # applied before the first collection tick.
         json = serialize(body)
         return unless json
+        return if DeadBro::FdPressure.high?
 
         uri = URI.parse(metrics_endpoint_url)
         http = Net::HTTP.new(uri.host, uri.port)
@@ -134,9 +158,16 @@ module DeadBro
       end
     end
 
-    def dispatch_request(url:, body:, event_name:, apply_settings: false)
-      json = serialize(body)
+    def metric_body(event_name, payload)
+      {event: event_name, payload: payload, sent_at: Time.now.utc.iso8601, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
+    end
+
+    # `json`: the body already serialized, when the caller had to measure it.
+    def dispatch_request(url:, body:, event_name:, apply_settings: false, json: nil)
+      json ||= serialize(body)
       return unless json
+      # Don't open a socket for ourselves while the host is short of files.
+      return if DeadBro::FdPressure.high?
 
       uri = URI.parse(url)
       http = Net::HTTP.new(uri.host, uri.port)
@@ -183,7 +214,7 @@ module DeadBro
     end
 
     def perform_request(http, request, event_name:, apply_settings: false)
-      response = http.request(request)
+      response = Timeout.timeout(upload_deadline_seconds) { http.request(request) }
 
       if response
         if @circuit_breaker && @configuration.circuit_breaker_enabled
@@ -220,6 +251,10 @@ module DeadBro
       nil
     end
 
+    def upload_deadline_seconds
+      @configuration.open_timeout.to_f + @configuration.read_timeout.to_f + UPLOAD_DEADLINE_PADDING_SECONDS
+    end
+
     def apply_settings_from_response(response)
       return unless response.is_a?(Net::HTTPSuccess)
 
@@ -234,11 +269,14 @@ module DeadBro
       # Malformed response — ignore, settings stay as-is
     end
 
-    def truncate_payload_for_request(payload)
+    # A super sample has LIMIT_FACTOR times the room, unless `factor` says
+    # otherwise (1: the usual limits, for one over the byte ceiling).
+    def truncate_payload_for_request(payload, factor: nil)
       return payload unless payload.is_a?(Hash)
 
-      max_sql = @configuration.max_sql_queries_to_send
-      max_logs = @configuration.max_logs_to_send
+      factor ||= payload[:super_sample] ? DeadBro::SuperSample::LIMIT_FACTOR : 1
+      max_sql = @configuration.max_sql_queries_to_send * factor
+      max_logs = @configuration.max_logs_to_send * factor
 
       out = payload.dup
 

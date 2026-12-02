@@ -1,6 +1,6 @@
 ## [Unreleased]
 
-## [0.2.39] - 2026-11-06
+## [0.2.43] - 2026-12-02
 
 ### Fixed
 - **Job arguments and the requests `ErrorMiddleware` reports now hide what the app's `config.filter_parameters` hide.** Controller payloads already arrived filtered by Rails (`request.filtered_parameters`), but job arguments and the params `ErrorMiddleware` reads from the Rack request only went through DeadBro's own list of sensitive keys. So what an app keeps out of its logs, such as phone numbers, email addresses and message bodies, reached DeadBro in plain text. With `:phone` in `filter_parameters`, `SmsReplyJob.perform_later(from_phone: "...")` now sends `from_phone: "[FILTERED]"`, in nested hashes too. `ErrorMiddleware` filters `rack.params` and the query strings in `rack.fullpath` and `rack.referer` with the request's filter (`action_dispatch.parameter_filter`, which Rails sets on every request), or else with the app's config. Outside Rails, only DeadBro's own list of sensitive keys applies.
@@ -11,6 +11,30 @@
 
 ### Changed
 - A job class that keeps its arguments out of the app's logs (`self.log_arguments = false`, or `config.active_job.log_arguments = false` for every job) now sends each argument as `"[FILTERED]"`, so only their number shows in DeadBro.
+
+## [0.2.42] - 2026-12-01
+
+### Fixed
+- **An upload to DeadBro could spin forever at 100% CPU.** If the descriptor number of an upload's socket was closed and handed to another file while the upload waited for a response, Net::HTTP's read loop never ended: each wait for data returned at once, so `read_timeout`, which limits each wait rather than the whole response, never fired. The dispatcher thread then held a core and the GVL until the process restarted. Each upload now has an overall deadline of `open_timeout + read_timeout + 15` seconds. The deadline covers only the POST to DeadBro, so requests and jobs that take longer than that are tracked as before.
+- **A stuck dispatcher worker is replaced.** A worker still on one job after 120 seconds is killed and a new one started, so uploads keep going even if a job outlives its deadline. `DeadBro::Dispatcher.instance.stuck_count` counts the replacements.
+
+### Changed
+- **No uploads near the open-file limit.** While the process has 90% or more of its open-file limit (`ulimit -n`) in use, DeadBro skips its uploads instead of opening sockets the app needs. The check runs at most every 5 seconds. Where the open descriptors or the limit can't be read, uploads go out as before.
+
+## [0.2.41] - 2026-11-29
+
+### Changed
+- **BroHub pages are never tracked.** BroHub 0.3.0 merged its tools into one gem, and its controllers are now named `BroHub::*` (`BroHub::Apm::*` for the DeadBro section, plus `BroHub::Safe::*`, `BroHub::Env::*`, `BroHub::Cache::*` and the hub's own pages). The built-in exclusion only covered the old `DeadBroHub::*` names, so the hub's pages showed up as the app's endpoints. Every `BroHub::*` controller is now excluded built-in, ahead of the remote-managed `excluded_controllers` list, and `DeadBroHub::*` still is.
+
+## [0.2.40] - 2026-11-23
+
+### Added
+- **Super samples.** DeadBro can ask for a number of super samples of a request type (a controller action or a job class), set per request type in the dashboard's Performance table and sent to the gem as the `super_samples_by_type` setting. While any are needed, each request and job is drawn with a 1% chance, and a drawn one whose type still needs a super sample is sent marked `super_sample: true`, with a hundred times the room: about 1 in 100 requests of that type. Every count and length DeadBro caps is a hundred times its usual limit (log entries, spans, cache, Redis, HTTP, Elasticsearch, view, `DeadBro.watch` and transaction events, SQL text, params, job arguments, cache and Redis keys, the user agent, error messages, backtraces and causes, `DeadBro.watch` labels and tags, `max_sql_queries_to_send` and `max_logs_to_send`), and it is sent whatever the sample rate. The one-hour tracking limit stays. A super sample over 4 MB of JSON is sent with the usual limits instead, marked `super_sample_capped: true`, so it still counts. Sensitive values are filtered as in every sample. DeadBro stores each one it receives and answers with the number still needed. Every process holds that number until its next response, so more than one process can send a super sample for the last one needed; DeadBro stores those as super samples too.
+
+## [0.2.39] - 2026-11-15
+
+### Changed
+- **The `dead_bro_hub` pages are never tracked.** Every page of the DeadBro section in BroHub (`DeadBroHub::*` controllers) fetches its data from DeadBro, so tracking them would have counted those reads as the app's own traffic. They are excluded built-in rather than through `excluded_controllers`, which DeadBro replaces wholesale whenever settings arrive; the exclusion can't be edited or removed from the dashboard. Uncaught exceptions from those pages are still reported.
 
 ## [0.2.38] - 2026-10-26
 
