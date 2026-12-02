@@ -75,9 +75,10 @@ module DeadBro
                 payload = {
                   library: lib,
                   method: req.method,
-                  url: uri && uri.to_s,
+                  url: DeadBro::HttpInstrumentation.safe_url(uri),
                   host: host,
-                  path: (uri && uri.path) || req.path,
+                  # req.path has the query string in it.
+                  path: (uri && uri.path) || DeadBro::HttpInstrumentation.safe_url(req.path),
                   status: response && response.code.to_i,
                   duration_ms: duration_ms,
                   start_offset_ms: start_offset_ms,
@@ -124,7 +125,7 @@ module DeadBro
                 payload = {
                   library: "typhoeus",
                   method: (respond_to?(:options) && options[:method]) ? options[:method].to_s.upcase : nil,
-                  url: req_url,
+                  url: DeadBro::HttpInstrumentation.safe_url(req_url),
                   status: response && response.code,
                   duration_ms: duration_ms
                 }
@@ -194,7 +195,7 @@ module DeadBro
                   payload = {
                     library: lib,
                     method: env.method.to_s.upcase,
-                    url: url_str,
+                    url: DeadBro::HttpInstrumentation.safe_url(url_str),
                     host: host,
                     path: url.path,
                     status: response&.status,
@@ -242,6 +243,12 @@ module DeadBro
       elasticsearch_host?(url.host.to_s, url.port) || !(url_str.include?("localhost") || url_str.include?("aberatii.com"))
     rescue *DeadBro::CONTAINED_ERRORS
       false
+    end
+
+    # A request's URL as it is recorded: without credentials, and without the
+    # secrets of its query string (see Subscriber.outgoing_url). nil for no URL.
+    def self.safe_url(url)
+      DeadBro::Subscriber.outgoing_url(url) unless url.nil?
     end
 
     def self.elasticsearch_host?(host, port)

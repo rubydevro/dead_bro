@@ -27,9 +27,7 @@ RSpec.describe DeadBro::SqlSubscriber do
     sensitive_sql = "SELECT * FROM users WHERE password = 'secret123' AND email = 'test@example.com'"
     sanitized = sql_subscriber.sanitize_sql(sensitive_sql)
 
-    expect(sanitized).to include("password = ?")
-    # The email sanitization might not work the same way, but password should be sanitized
-    expect(sanitized).not_to include("secret123")
+    expect(sanitized).to eq("SELECT * FROM users WHERE password = ? AND email = 'test@example.com'")
   end
 
   it "limits query length" do
@@ -38,6 +36,64 @@ RSpec.describe DeadBro::SqlSubscriber do
 
     expect(sanitized.length).to be <= 1004 # 1000 + "..."
     expect(sanitized).to end_with("...")
+  end
+
+  # The values of a statement that doesn't use bind parameters are in its
+  # text: the secrets among them aren't sent (see DeadBro::SqlObfuscator).
+  describe ".sanitize_sql" do
+    # MySQL takes double quotes for a string, every other database for a name.
+    it "reads the statement by the rules of the adapter it ran on" do
+      sql = %(SELECT * FROM api_clients WHERE api_key = "made-up-api-key")
+
+      expect(sql_subscriber.sanitize_sql(sql, double("Connection", adapter_name: "Mysql2")))
+        .to eq("SELECT * FROM api_clients WHERE api_key = ?")
+      expect(sql_subscriber.sanitize_sql(sql, double("Connection", adapter_name: "PostgreSQL"))).to eq(sql)
+    end
+
+    # Rails before 6.0 doesn't pass the connection in the event.
+    it "takes the adapter of the app's database when it isn't given the connection" do
+      database = double("DatabaseConfig", adapter: "mysql2")
+      stub_const("ActiveRecord::Base", double("ActiveRecord::Base", connection_db_config: database))
+
+      expect(sql_subscriber.sanitize_sql(%(SELECT * FROM api_clients WHERE api_key = "made-up-api-key")))
+        .to eq("SELECT * FROM api_clients WHERE api_key = ?")
+    end
+
+    # Half a string doesn't show whether it is a secret.
+    it "ends a statement the cap cut inside a string with the placeholder and the marker" do
+      sql = "INSERT INTO notes (title, body) VALUES ('Standup', '#{"made-up note " * 100}')"
+
+      expect(sql_subscriber.sanitize_sql(sql)).to eq("INSERT INTO notes (title, body) VALUES ('Standup', ?...")
+    end
+
+    it "sends a tracked statement without its secrets, and with its ids" do
+      sql_subscriber.subscribe!
+      sql_subscriber.start_request_tracking
+
+      ActiveSupport::Notifications.instrument(
+        "sql.active_record",
+        sql: "UPDATE `users` SET `users`.`otp_secret` = 'made-up-otp-secret' WHERE `users`.`id` = 42",
+        name: "User Update", connection_id: 1, connection: double("Connection", adapter_name: "Trilogy")
+      ) {}
+
+      expect(sql_subscriber.stop_request_tracking.map { |a| a[:sql] })
+        .to eq(["UPDATE `users` SET `users`.`otp_secret` = ? WHERE `users`.`id` = 42"])
+    end
+
+    it "counts statements that differ only in a secret as one" do
+      sql_subscriber.subscribe!
+      sql_subscriber.start_request_tracking
+
+      %w[made-up-token another-token].each do |token|
+        ActiveSupport::Notifications.instrument(
+          "sql.active_record",
+          sql: "SELECT * FROM sessions WHERE account_id = 7 AND token = '#{token}'", name: "Session Load", connection_id: 1
+        ) {}
+      end
+
+      aggregates = sql_subscriber.stop_request_tracking
+      expect(aggregates.map { |a| [a[:sql], a[:count]] }).to eq([["SELECT * FROM sessions WHERE account_id = 7 AND token = ?", 2]])
+    end
   end
 
   it "tracks SQL queries during request processing" do
@@ -619,6 +675,34 @@ RSpec.describe DeadBro::SqlSubscriber do
       expect(sql_subscriber.scrub_explain_plan(plan)).to eq(plan)
     end
 
+    it "blanks the numbers a secret's column is compared with, and keeps the ids" do
+      plan = <<~PLAN.chomp
+        Index Scan using index_codes_on_otp_code on codes  (cost=0.29..8.31 rows=1 width=72)
+          Index Cond: (otp_code = 482913)
+          Filter: ((attempts < 3) AND (user_id = 42))
+      PLAN
+
+      expect(sql_subscriber.scrub_explain_plan(plan)).to eq(<<~PLAN.chomp)
+        Index Scan using index_codes_on_otp_code on codes  (cost=0.29..8.31 rows=1 width=72)
+          Index Cond: (otp_code = ?)
+          Filter: ((attempts < 3) AND (user_id = 42))
+      PLAN
+    end
+
+    # MySQL's tree format.
+    it "keeps the estimates that follow a condition on its line" do
+      plan = "-> Filter: ((codes.otp_code = 482913) and (codes.user_id = 42))  (cost=0.35 rows=1)"
+
+      expect(sql_subscriber.scrub_explain_plan(plan))
+        .to eq("-> Filter: ((codes.otp_code = ?) and (codes.user_id = 42))  (cost=0.35 rows=1)")
+    end
+
+    it "sends no plan rather than an unscrubbed one when scrubbing fails" do
+      allow(DeadBro::SqlObfuscator).to receive(:obfuscate).and_raise(RegexpError)
+
+      expect(sql_subscriber.scrub_explain_plan("Seq Scan on codes\n  Filter: (code = 482913)")).to be_nil
+    end
+
     it "passes through non-strings" do
       expect(sql_subscriber.scrub_explain_plan(nil)).to be_nil
     end
@@ -655,6 +739,25 @@ RSpec.describe DeadBro::SqlSubscriber do
       expect(query_info[:explain_plan]).to include("Seq Scan")
       expect(sql_subscriber).to have_received(:interpolate_sql_with_binds)
       expect(connection).to have_received(:select_all)
+    end
+
+    # The log entry is sent with the request, and the database's message
+    # quotes the statement it failed on.
+    it "logs a failed EXPLAIN without the statement's secrets" do
+      allow(Thread).to receive(:new).and_yield.and_return(double("Thread"))
+      allow($stdout).to receive(:puts)
+      allow(connection).to receive(:select_all)
+        .and_raise(RuntimeError, %(syntax error at or near "FOR"\nLINE 1: EXPLAIN SELECT * FROM users WHERE token = 'made-up-token' AND id = 42))
+      Thread.current[:dead_bro_logs] = []
+
+      sql_subscriber.start_explain_background("SELECT * FROM users WHERE token = $1 AND id = $2", 123, query_info, ["made-up-token", 42])
+
+      expect(Thread.current[:dead_bro_logs].map { |entry| entry[:msg] }).to eq(
+        [%(Failed to capture EXPLAIN plan: syntax error at or near "FOR"\nLINE 1: EXPLAIN SELECT * FROM users WHERE token = ? AND id = 42)]
+      )
+      expect(query_info[:explain_plan]).to be_nil
+    ensure
+      Thread.current[:dead_bro_logs] = nil
     end
   end
 end

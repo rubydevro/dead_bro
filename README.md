@@ -76,8 +76,24 @@ To control data volume, DeadBro supports request sampling (track a percentage of
 ## SQL Query Tracking
 
 DeadBro automatically tracks SQL queries executed during each request and job. Each request will include a `sql_queries` array containing:
-- `sql` - The SQL query (always sanitized)
+- `sql` - The SQL statement, cut to 1,000 characters, with its secrets replaced by `?` and everything else as it ran (see below)
 - `name` - Query name (e.g., "User Load", "User Update")
+
+### What is hidden in SQL
+
+A statement carries its values in its text whenever it doesn't use bind parameters: always with MySQL, with PostgreSQL when prepared statements are off (PgBouncer, or Rails' query log tags, which turn them off), and on every database for `where("token = ?", token)`, `insert_all` and hand-written SQL. Ids, names, dates and amounts are sent as they are, so a statement shows which record it touched:
+
+```sql
+UPDATE "users" SET "api_key" = ?, "sign_in_count" = 7 WHERE "users"."id" = 42
+```
+
+A value is replaced by `?` when:
+
+- **Its column is named like a secret.** DeadBro's own names are `password`, `token`, `secret`, `api_key`, `otp`, `salt`, `signature`, `private_key`, `card_number`, `cvv` and the like as a whole part of a column's name (`reset_password_token`, `clientSecret`), and anything with `crypt` in it. Your app's `config.filter_parameters` count too: a symbol or a string names every column it is part of and a pattern the ones it matches, as Rails matches params; a proc isn't used. The value is replaced wherever it stands: compared, set, in an `IN` list, among the values of an `INSERT` (matched to the column list by position), looked up as a JSON key (`settings->>'api_key'`) or passed to `crypt()`.
+- **It looks like a secret**, whatever its column is called: 32 or more hexadecimal digits, 32 or more mixed-case letters and digits in one run, a JWT, a password hash (`$2a$...`), a PEM block, a URL with credentials, or a JSON document or query string that holds a value under a secret's name.
+- **It can't be told what it is**: the strings of an `INSERT` without a column list, and a string the 1,000-character limit cut.
+
+A secret stored in a column whose name doesn't say so (`value`, `data`), and that doesn't look like one, is sent. Add the column's name to `config.filter_parameters` to hide it; request params of that name are then hidden as well.
 - `duration_ms` - Query execution time in milliseconds
 - `cached` - Whether the query was cached
 - `connection_id` - Database connection ID
@@ -93,7 +109,7 @@ DeadBro can automatically capture the query plan (`EXPLAIN`) of slow SELECT quer
 - **Plan-only, never executed**: DeadBro runs plain `EXPLAIN` (never `EXPLAIN ANALYZE`), which asks the database for its plan without executing the statement. Your queries are never re-run and your data is never touched.
 - **SELECT-only allowlist**: only `SELECT` statements (and read-only `WITH ... SELECT` CTEs) are ever explained. INSERT/UPDATE/DELETE, DDL, and multi-statement strings are always skipped.
 - **Local opt-in required**: the feature is off unless you enable it in your own `DeadBro.configure` block. The DeadBro backend can remotely *disable* it (e.g. plan gating), but can never switch it on.
-- **Value scrubbing**: quoted string literals echoed in plan text (e.g. `Filter: email = 'a@b.com'`) are replaced with `?` before the plan leaves your app.
+- **Value scrubbing**: quoted string literals echoed in plan text (e.g. `Filter: email = 'a@b.com'`) are replaced with `?` before the plan leaves your app, and so is a number that a secret's column is compared with (e.g. `Index Cond: (otp_code = 482913)`). Other numbers, ids included, are kept.
 - **Bounded overhead**: plans are captured on background threads (max 3 concurrent per request); at request end DeadBro waits at most 0.5s for stragglers, then drops them.
 
 ### Configuration
@@ -109,6 +125,16 @@ DeadBro can automatically capture the query plan (`EXPLAIN`) of slow SELECT quer
 - Everything else — the `slow_query_threshold_ms` cutoff and enabling/disabling the feature — is managed from the dashboard.
 
 When a slow query is detected, the `explain_plan` field in the SQL query data contains the database's `EXPLAIN` (or `EXPLAIN QUERY PLAN` on SQLite) output — the planner's chosen strategy, estimated costs and row counts — useful for spotting missing indexes or unexpected sequential scans. Because the statement is never executed, plans show estimates rather than actual runtimes.
+
+## Outgoing HTTP Tracking
+
+DeadBro records the requests your app sends through Net::HTTP, Faraday and Typhoeus. Each request and job includes an `http_outgoing` array containing:
+- `library` - The library the request went through: `net_http`, `faraday` or `typhoeus` (`typesense` for a request to a Typesense host)
+- `method`, `host`, `path`, `status` - The request and the response's status
+- `url` - The URL without its credentials (`user:password@`) and its fragment, and with `[FILTERED]` for the secrets of its query string: `https://api.example.com/v2/events.json?size=200&page=2&apikey=[FILTERED]`. A value is hidden when its name says it is a secret (`apikey`, `key`, `access_token`, `client_secret`, `signature`, `sig`, `password` and the like, and the names in your app's `config.filter_parameters`), or when it looks like a key whatever it is called (32 or more hexadecimal digits or mixed-case letters and digits, a JWT). The other values are kept. A secret that is part of the path itself (as in some webhook URLs) is not hidden.
+- `duration_ms` - How long the request took
+
+Request and response headers and bodies are never recorded.
 
 ## View Rendering Tracking
 
@@ -160,7 +186,7 @@ DeadBro automatically tracks ActiveJob background jobs when ActiveJob is availab
 - `job_class` - The job class name (e.g., "UserMailer::WelcomeEmail")
 - `job_id` - Unique job identifier
 - `queue_name` - The queue the job was processed from
-- `arguments` - Sanitized job arguments (sensitive data filtered)
+- `arguments` - The job's arguments (up to 10). In hash arguments, at any depth, the value of a key named in the app's `config.filter_parameters` or in DeadBro's own list (`password`, `token`, `secret`, `api_key`, ...) is sent as `"[FILTERED]"`. A job class with `self.log_arguments = false` sends each argument as `"[FILTERED]"`.
 - `duration_ms` - Job execution time in milliseconds
 - `status` - "completed" or "failed"
 - `sql_queries` - Array of SQL queries executed during the job
@@ -179,6 +205,7 @@ DeadBro includes a lightweight **control plane metrics** job that runs periodica
 
 Everything is **best effort** and designed to be **safe and low overhead**:
 
+- Nothing is collected without an API key or while the monitor is off in the app's settings, so development, test and rake processes don't query the job backend or the database for it.
 - Collection never raises; failures are reported as `{error_class, error_message}` under the respective section key.
 - No sensitive data is sent (no job arguments, env vars, CLI args, or full SQL text in these control-plane metrics).
 - CPU and network *rates* require two samples; on the first run you may see `nil` for `cpu_pct` or network `*_bytes_per_s` fields until a second sample is available.
