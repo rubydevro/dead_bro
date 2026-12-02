@@ -256,7 +256,10 @@ module DeadBro
       end
 
       command_name = parts.first&.upcase
-      key = parts[1]
+      # What follows AUTH is the connection's password (or its user name), not
+      # a key. redis-rb 4 sends it through the client's `call` when it opens a
+      # connection, which can be in the middle of a tracked request.
+      key = (command_name == "AUTH") ? nil : parts[1]
       args_count = parts.length - 1 if parts.any?
 
       {

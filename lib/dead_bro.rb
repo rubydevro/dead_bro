@@ -11,6 +11,7 @@ module DeadBro
   autoload :Collectors, "dead_bro/collectors"
   autoload :Subscriber, "dead_bro/subscriber"
   autoload :SqlSubscriber, "dead_bro/sql_subscriber"
+  autoload :SqlObfuscator, "dead_bro/sql_obfuscator"
   autoload :SqlTrackingMiddleware, "dead_bro/sql_tracking_middleware"
   autoload :CacheSubscriber, "dead_bro/cache_subscriber"
   autoload :RedisSubscriber, "dead_bro/redis_subscriber"
@@ -35,6 +36,7 @@ module DeadBro
   autoload :SuperSample, "dead_bro/super_sample"
   autoload :MiddlewareProbe, "dead_bro/middleware_probe"
   autoload :Sanitizer, "dead_bro/sanitizer"
+  autoload :Secrets, "dead_bro/secrets"
   begin
     require "dead_bro/railtie"
   rescue LoadError
@@ -189,6 +191,8 @@ module DeadBro
     nil
   end
 
+  # The app's config.filter_parameters as it wrote them (SqlObfuscator reads
+  # column names by them); nil outside Rails.
   def self.app_filter_parameters
     return nil unless defined?(::Rails) && ::Rails.respond_to?(:application)
 
@@ -196,7 +200,6 @@ module DeadBro
     filters = config.filter_parameters if config.respond_to?(:filter_parameters)
     filters.is_a?(Array) ? filters : nil
   end
-  private_class_method :app_filter_parameters
 
   def self.process_kind
     @process_kind ||= begin
@@ -378,7 +381,7 @@ module DeadBro
             raw_sql = data[:sql].to_s
             # Normalize SQL so identical logical queries group together
             normalized_sql = begin
-              sql = DeadBro::SqlSubscriber.sanitize_sql(raw_sql)
+              sql = DeadBro::SqlSubscriber.sanitize_sql(raw_sql, data[:connection])
               # Collapse whitespace
               sql = sql.gsub(/\s+/, " ").strip
               # Normalize numeric literals and quoted strings to '?'

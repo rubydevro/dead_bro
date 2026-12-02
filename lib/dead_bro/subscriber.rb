@@ -462,6 +462,70 @@ module DeadBro
     end
     private_class_method :query_param_name
 
+    # The credentials of a URL (scheme://user:password@host), up to the last
+    # "@" before its path: a password may hold one unencoded.
+    URL_CREDENTIALS_RE = %r{\A((?:[a-z][a-z0-9+.-]*:)?//)[^/?#]*@}i
+    # What Google's APIs, among others, take the API key as. Only as the whole
+    # name (a sort_key isn't one), and not one of Secrets' names: a "key"
+    # column of the app's own is rarely a secret.
+    OUTGOING_KEY_RE = /\Akey\z/i
+
+    # url (a path or a full URL) of a request the app sends to another
+    # service, as it is recorded: without its credentials and its fragment,
+    # and with "[FILTERED]" for the query values that are secrets. The other
+    # values (ids, search terms, page numbers) tell one call from another and
+    # are kept.
+    #
+    # A value is a secret when its name says so (Secrets.name?, "key", the
+    # app's filter_parameters), or when it looks like one (Secrets.value?):
+    # another service calls its key what it likes (appid, k, ...), so the
+    # names alone wouldn't catch them all.
+    def self.outgoing_url(url)
+      url = sanitize_string(url)
+      url = url[0, url.index("#")] if url.include?("#")
+      url = url.sub(URL_CREDENTIALS_RE, '\1') if url.include?("@")
+
+      base, query = url.split("?", 2)
+      return url unless query&.include?("=")
+
+      filter = DeadBro.parameter_filter
+      "#{base}?#{query.split("&", -1).map { |pair| outgoing_pair(pair, filter) }.join("&")}"
+    end
+
+    def self.outgoing_pair(pair, filter)
+      name, value = pair.split("=", 2)
+      return pair if value.nil? || value.empty?
+
+      key = query_param_name(name)
+      return "#{name}=[FILTERED]" if outgoing_secret?(key, value)
+
+      if filter
+        filtered = filter.filter(key => value)[key]
+        return "#{name}=#{filtered}" unless filtered == value
+      end
+
+      # a=1;email=...: a server may split pairs at ";" too. What follows the
+      # first value is read as a pair of its own, and a secret in it takes
+      # everything up to the next "&" with it.
+      first, rest = value.split(";", 2)
+      rest.nil? ? pair : "#{name}=#{first};#{outgoing_pair(rest, filter)}"
+    end
+    private_class_method :outgoing_pair
+
+    def self.outgoing_secret?(key, value)
+      DeadBro::Secrets.name?(key) || OUTGOING_KEY_RE.match?(key) || DeadBro::Secrets.value?(percent_decoded(value))
+    end
+    private_class_method :outgoing_secret?
+
+    # value with its %XX escapes read. "+" stays: unescaped, it is part of a
+    # Base64 key more often than it is a space.
+    def self.percent_decoded(value)
+      return value unless value.include?("%")
+
+      sanitize_string(value.b.gsub(/%\h\h/n) { |escape| escape[1, 2].hex.chr }.force_encoding(Encoding::UTF_8))
+    end
+    private_class_method :percent_decoded
+
     # Recursively truncate values to reasonable sizes to avoid huge payloads, and
     # redact values whose key looks sensitive at any nesting level. A nil limit
     # cuts nothing.

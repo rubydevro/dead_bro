@@ -189,7 +189,7 @@ RSpec.describe "DeadBro never raising into the host app" do
 
       queries = DeadBro::SqlSubscriber.stop_request_tracking
       expect(queries.size).to eq(1)
-      expect(queries.first[:sql]).to eq("SELECT * FROM visits WHERE user_agent = ?")
+      expect(queries.first[:sql]).to eq("SELECT * FROM visits WHERE user_agent = '�'")
     end
 
     it "records it without an EXPLAIN when it's slow enough to be explained" do
