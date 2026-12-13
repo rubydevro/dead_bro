@@ -425,7 +425,9 @@ module DeadBro
     # the rest is kept as it was sent. Sensitive are the names sensitive_key?
     # matches and, given filter (see DeadBro.parameter_filter), the ones the
     # app's filter_parameters name, which is what Rails' request.filtered_path
-    # does.
+    # does. E-mail addresses and phone numbers are filtered whatever the
+    # app's list says: by their name (Secrets.personal_name?), and an e-mail
+    # address by its look too.
     def self.filter_url(url, filter = nil)
       url = sanitize_string(url)
       return url unless url.include?("?")
@@ -434,14 +436,14 @@ module DeadBro
       # This runs on every request with a query string, and most have none of
       # the words in them. Names are matched as sent here: a word spelled with
       # %-encoded letters, which browsers don't send, isn't caught.
-      return url if filter.nil? && !SENSITIVE_WORD_RE.match?(query)
+      return url if filter.nil? && !SENSITIVE_WORD_RE.match?(query) && !DeadBro::Secrets.may_be_personal?(query)
 
       pairs = query.split(/([&;])/).map do |part|
         name, value = part.split("=", 2)
         next part if value.nil?
 
         key = query_param_name(name)
-        if sensitive_key?(key)
+        if sensitive_key?(key) || personal_param?(key, value)
           "#{name}=[FILTERED]"
         elsif filter
           "#{name}=#{filter.filter(key => value)[key]}"
@@ -451,6 +453,12 @@ module DeadBro
       end
       "#{base}?#{pairs.join}"
     end
+
+    # Whether a query param holds an e-mail address or a phone number.
+    def self.personal_param?(key, value)
+      DeadBro::Secrets.personal_name?(key) || DeadBro::Secrets.email?(percent_decoded(value))
+    end
+    private_class_method :personal_param?
 
     # The param name as Rails sees it: user%5Bemail%5D is user[email].
     def self.query_param_name(name)
@@ -496,18 +504,20 @@ module DeadBro
       name, value = pair.split("=", 2)
       return pair if value.nil? || value.empty?
 
+      # a=1;email=...: a server may split pairs at ";" too. What follows the
+      # first value is read as a pair of its own, and a secret in it takes
+      # everything up to the next "&" with it. So when a pair follows, the
+      # look of the first value alone tells whether it is a secret: the pair
+      # is told on its own.
+      first, rest = value.split(";", 2)
       key = query_param_name(name)
-      return "#{name}=[FILTERED]" if outgoing_secret?(key, value)
+      return "#{name}=[FILTERED]" if outgoing_secret?(key, rest&.include?("=") ? first : value)
 
       if filter
         filtered = filter.filter(key => value)[key]
         return "#{name}=#{filtered}" unless filtered == value
       end
 
-      # a=1;email=...: a server may split pairs at ";" too. What follows the
-      # first value is read as a pair of its own, and a secret in it takes
-      # everything up to the next "&" with it.
-      first, rest = value.split(";", 2)
       rest.nil? ? pair : "#{name}=#{first};#{outgoing_pair(rest, filter)}"
     end
     private_class_method :outgoing_pair

@@ -27,7 +27,7 @@ RSpec.describe DeadBro::SqlSubscriber do
     sensitive_sql = "SELECT * FROM users WHERE password = 'secret123' AND email = 'test@example.com'"
     sanitized = sql_subscriber.sanitize_sql(sensitive_sql)
 
-    expect(sanitized).to eq("SELECT * FROM users WHERE password = ? AND email = 'test@example.com'")
+    expect(sanitized).to eq("SELECT * FROM users WHERE password = ? AND email = ?")
   end
 
   it "limits query length" do

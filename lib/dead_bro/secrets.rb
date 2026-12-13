@@ -30,12 +30,31 @@ module DeadBro
     COUNTER_RE = /(?<![A-Za-z0-9])token_(?:count|usage|limit|budget|quota)(?![A-Za-z0-9])/i
     CAMEL_RE = /([a-z\d])([A-Z])/
 
+    # Personal data sent masked whatever the app's filter_parameters say: an
+    # e-mail address or a phone number, by the name it is stored or sent
+    # under (email, work_email, emailAddress, phone, mobile_phone,
+    # phone_number, telephone, msisdn). An app on Rails before 7.1, or one
+    # whose list is still [:password], filters neither.
+    PERSONAL_WORDS = "e[_-]?mails?|phones?|telephones?|mobile[_-]?numbers?|msisdn"
+    PERSONAL_NAME_RE = /(?<![A-Za-z0-9])(?:#{PERSONAL_WORDS})(?![A-Za-z0-9])/i
+    # Names that say something about the address or the number rather than
+    # hold it: email_verified, email_confirmed_at, email_template_id,
+    # phone_type. (phone_country_code isn't one: it is sent masked.)
+    PERSONAL_ABOUT_RE = /(?:mails?|phones?|numbers?|msisdn)(?:[_-][a-z0-9]+)*?[_-](?:ids?|count|at|on|verified|confirmed|enabled|disabled|type|kind|status|templates?|notifications?|opt[_-]?in|opted[_-]?in|frequency|provider)(?![A-Za-z0-9])/i
+    # The words above anywhere in a text: one cheap match tells that a query
+    # string names none of them.
+    PERSONAL_WORD_RE = /mail|phone|msisdn/i
+    # An e-mail address anywhere in a text. Matched from its "@" only, so a
+    # long text costs one try per "@" in it.
+    EMAIL_RE = /(?<=[A-Za-z0-9._%+-])@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/
+
     # Letters every name? has some of, in lower case: text with none of them
     # names no secret. Looking for these one after the other takes a
     # fraction of the time NAME_RE takes to try each of its words at each
     # character, which is what lets every statement an app runs be looked at
     # (see SqlObfuscator::Rules#may_name_secret?).
-    LETTERS = %w[pass pwd pin secret ssn salt sig token key auth credential card cvv cvc crypt otp hmac jwt bearer identified].freeze
+    LETTERS = %w[pass pwd pin secret ssn salt sig token key auth credential card cvv cvc crypt otp hmac jwt bearer identified
+      mail phone msisdn].freeze
 
     # A name with a value under it, inside a larger value:
     # {"api_key":"..."}, password=..., user[token]=..., Authorization: ...
@@ -52,10 +71,33 @@ module DeadBro
 
     module_function
 
-    # Whether a column, a param or a key is named like a secret.
+    # Whether a column, a param or a key is named like a secret, or like what
+    # holds an e-mail address or a phone number (personal_name?).
     def name?(name)
       name = name.gsub(CAMEL_RE, '\1_\2') if CAMEL_RE.match?(name)
-      NAME_RE.match?(name) && !COUNTER_RE.match?(name)
+      (NAME_RE.match?(name) && !COUNTER_RE.match?(name)) || personal_snake_name?(name)
+    end
+
+    # Whether a param or a key is named like what holds an e-mail address or a
+    # phone number.
+    def personal_name?(name)
+      name = name.gsub(CAMEL_RE, '\1_\2') if CAMEL_RE.match?(name)
+      personal_snake_name?(name)
+    end
+
+    def personal_snake_name?(name)
+      PERSONAL_NAME_RE.match?(name) && !PERSONAL_ABOUT_RE.match?(name)
+    end
+
+    # Whether text holds an e-mail address.
+    def email?(text)
+      text.include?("@") && EMAIL_RE.match?(text)
+    end
+
+    # Whether text may name or hold personal data: false tells that a query
+    # string has none of it, at the cost of a couple of searches.
+    def may_be_personal?(text)
+      text.include?("@") || text.include?("%40") || PERSONAL_WORD_RE.match?(text)
     end
 
     # Whether text is a secret by the look of it, or holds one under its name.
@@ -67,12 +109,16 @@ module DeadBro
     # $argon2id$...); 32 or more hexadecimal digits, which a key, a token or
     # a digest is written in; what API keys mostly are, 32 characters or
     # more of mixed-case letters and digits; a JWT; a PEM block; a URL with
-    # credentials; an Authorization header. Not one: a UUID, a number, a
-    # word, and an id that is shorter or all in one case.
+    # credentials; an Authorization header; and, though it is no secret, an
+    # e-mail address, which is personal data sent masked wherever it is. Not
+    # one: a UUID, a number, a word, and an id that is shorter or all in one
+    # case.
     #
     # Asked of every string of a statement that is read: what costs least
     # to tell comes first.
     def shaped?(text)
+      return true if email?(text)
+
       size = text.bytesize
       return false if size < 8
       return true if text.getbyte(0) == 36 && PASSWORD_HASH_RE.match?(text)

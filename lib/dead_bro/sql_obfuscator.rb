@@ -177,7 +177,7 @@ module DeadBro
 
       code.include?("eyJ") || code.include?("://") || code.include?("-----BEGIN") || code.include?("Bearer") ||
         code.match?(QUOTED_RANDOM_KEY) || long_hex?(code) ||
-        (code.include?("$") && code.match?(QUOTED_PASSWORD_HASH))
+        (code.include?("$") && code.match?(QUOTED_PASSWORD_HASH)) || Secrets.email?(code)
     end
 
     # Whether code holds 32 hexadecimal digits in a row. Such a run covers

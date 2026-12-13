@@ -152,9 +152,9 @@ RSpec.describe DeadBro::SqlObfuscator do
     end
 
     it "is replaced when it is passed to a function that encrypts" do
-      sql = "SELECT * FROM users WHERE email = 'dana@example.com' AND password_hash = crypt('made-up-password', password_hash)"
+      sql = "SELECT * FROM users WHERE name = 'Dana Ellis' AND password_hash = crypt('made-up-password', password_hash)"
 
-      expect(obfuscate(sql)).to eq("SELECT * FROM users WHERE email = 'dana@example.com' AND password_hash = crypt(?, password_hash)")
+      expect(obfuscate(sql)).to eq("SELECT * FROM users WHERE name = 'Dana Ellis' AND password_hash = crypt(?, password_hash)")
     end
 
     it "is replaced in the statements that set a database user's password" do
@@ -165,11 +165,11 @@ RSpec.describe DeadBro::SqlObfuscator do
 
   describe "the values of an INSERT" do
     it "are matched to the column list" do
-      sql = %(INSERT INTO "users" ("email", "encrypted_password", "api_key", "sign_in_count") ) +
-        %(VALUES ('dana@example.com', 'made-up-password-hash', 'made-up-api-key', 3) RETURNING "id")
+      sql = %(INSERT INTO "users" ("name", "encrypted_password", "api_key", "sign_in_count") ) +
+        %(VALUES ('Dana Ellis', 'made-up-password-hash', 'made-up-api-key', 3) RETURNING "id")
 
       expect(obfuscate(sql)).to eq(
-        %(INSERT INTO "users" ("email", "encrypted_password", "api_key", "sign_in_count") VALUES ('dana@example.com', ?, ?, 3) RETURNING "id")
+        %(INSERT INTO "users" ("name", "encrypted_password", "api_key", "sign_in_count") VALUES ('Dana Ellis', ?, ?, 3) RETURNING "id")
       )
     end
 
@@ -348,9 +348,9 @@ RSpec.describe DeadBro::SqlObfuscator do
     end
 
     it "replaces a string the length cap cut short, up to the cut" do
-      sql = "INSERT INTO users (email, api_key) VALUES ('dana@example.com', 'made-up-api-k"
+      sql = "INSERT INTO users (name, api_key) VALUES ('Dana Ellis', 'made-up-api-k"
 
-      expect(obfuscate(sql, cut: true)).to eq("INSERT INTO users (email, api_key) VALUES ('dana@example.com', ?")
+      expect(obfuscate(sql, cut: true)).to eq("INSERT INTO users (name, api_key) VALUES ('Dana Ellis', ?")
     end
 
     # A secret can't be told by half its look.

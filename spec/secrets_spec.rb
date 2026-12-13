@@ -44,7 +44,7 @@ RSpec.describe DeadBro::Secrets do
 
     it "takes ids, names and text for what they are" do
       [
-        "42", "550e8400-e29b-41d4-a716-446655440000", "Jordan Ellis", "dana@example.com", "2026-12-02 10:15:00.123456",
+        "42", "550e8400-e29b-41d4-a716-446655440000", "Jordan Ellis", "user@localhost", "v1.2@3.4", "2026-12-02 10:15:00.123456",
         "how-to-rotate-an-api-key-in-2026-step-by-step", "A1b2C3d4", "0123456789abcdef", "https://example.com/orders/42",
         "ROUTING40VANSBEFOREBREAKFAST2026X1", "Bearer of good news"
       ].each do |text|
