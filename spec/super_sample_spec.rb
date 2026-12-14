@@ -523,7 +523,17 @@ RSpec.describe DeadBro::SuperSample do
       expect(ordinary[:arguments][0]).to eq("#{"a" * 200}...")
       expect(ordinary[:arguments][1].size).to eq(20)
       expect(ordinary[:arguments][2]).to eq((1..5).to_a)
-      expect(whole[:arguments]).to eq(["a" * 300, options, (1..8).to_a] + Array.new(9) { |i| "extra #{i}" })
+      expect(whole[:arguments]).to eq(["a" * 300, options.merge("password" => "[FILTERED]"), (1..8).to_a] + Array.new(9) { |i| "extra #{i}" })
+    end
+
+    it "a job's arguments that its class keeps out of the logs, each still sent as [FILTERED]" do
+      quiet_job = job(Array.new(12) { |i| "row #{i}" })
+      quiet_job.class.define_singleton_method(:log_arguments?) { false }
+
+      ordinary, whole = ordinary_then_super { perform(quiet_job) }
+
+      expect(ordinary[:arguments]).to eq(["[FILTERED]"] * 10)
+      expect(whole[:arguments]).to eq(["[FILTERED]"] * 12)
     end
 
     it "a failed job's message and backtrace" do

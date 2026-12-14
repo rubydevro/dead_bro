@@ -11,6 +11,7 @@ module DeadBro
   autoload :Collectors, "dead_bro/collectors"
   autoload :Subscriber, "dead_bro/subscriber"
   autoload :SqlSubscriber, "dead_bro/sql_subscriber"
+  autoload :SqlObfuscator, "dead_bro/sql_obfuscator"
   autoload :SqlTrackingMiddleware, "dead_bro/sql_tracking_middleware"
   autoload :CacheSubscriber, "dead_bro/cache_subscriber"
   autoload :RedisSubscriber, "dead_bro/redis_subscriber"
@@ -35,6 +36,7 @@ module DeadBro
   autoload :SuperSample, "dead_bro/super_sample"
   autoload :MiddlewareProbe, "dead_bro/middleware_probe"
   autoload :Sanitizer, "dead_bro/sanitizer"
+  autoload :Secrets, "dead_bro/secrets"
   begin
     require "dead_bro/railtie"
   rescue LoadError
@@ -160,6 +162,43 @@ module DeadBro
     Socket.gethostname
   rescue
     "unknown"
+  end
+
+  # The app's config.filter_parameters as an ActiveSupport::ParameterFilter,
+  # so that what the app hides from its own logs stays out of DeadBro too.
+  # Controller params arrive filtered by Rails (request.filtered_parameters);
+  # job arguments and what ErrorMiddleware reads from the Rack request don't.
+  # ErrorMiddleware passes the request's own list instead
+  # (env["action_dispatch.parameter_filter"]).
+  #
+  # nil outside Rails, with no filters, or without ActiveSupport's
+  # ParameterFilter. Any other error is raised, so that callers drop the
+  # values rather than send them unfiltered.
+  def self.parameter_filter(filters = nil)
+    filters = app_filter_parameters unless filters.is_a?(Array)
+    return nil if filters.nil? || filters.empty?
+
+    # Kept until the list changes: building one per job costs more than
+    # comparing the lists.
+    cached = @parameter_filter
+    return cached[1] if cached && cached[0] == filters
+
+    require "active_support/parameter_filter"
+    filter = ::ActiveSupport::ParameterFilter.new(filters)
+    @parameter_filter = [filters.dup, filter]
+    filter
+  rescue LoadError
+    nil
+  end
+
+  # The app's config.filter_parameters as it wrote them (SqlObfuscator reads
+  # column names by them); nil outside Rails.
+  def self.app_filter_parameters
+    return nil unless defined?(::Rails) && ::Rails.respond_to?(:application)
+
+    config = ::Rails.application&.config
+    filters = config.filter_parameters if config.respond_to?(:filter_parameters)
+    filters.is_a?(Array) ? filters : nil
   end
 
   def self.process_kind
@@ -342,7 +381,7 @@ module DeadBro
             raw_sql = data[:sql].to_s
             # Normalize SQL so identical logical queries group together
             normalized_sql = begin
-              sql = DeadBro::SqlSubscriber.sanitize_sql(raw_sql)
+              sql = DeadBro::SqlSubscriber.sanitize_sql(raw_sql, data[:connection])
               # Collapse whitespace
               sql = sql.gsub(/\s+/, " ").strip
               # Normalize numeric literals and quoted strings to '?'

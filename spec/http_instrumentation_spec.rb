@@ -58,6 +58,135 @@ RSpec.describe DeadBro::HttpInstrumentation do
     end
   end
 
+  # The secrets of a query string aren't recorded; the ids, search terms and
+  # page numbers that tell one call from another are.
+  describe ".safe_url" do
+    def app_filter_parameters(filters)
+      app_config = double("Rails::Application::Configuration", filter_parameters: filters)
+      stub_const("Rails", double("Rails", application: double("Rails::Application", config: app_config)))
+    end
+
+    it "replaces the values whose name says they are secrets, and keeps the others" do
+      expect(described_class.safe_url("https://api.example.com/v2/events.json?size=200&page=0&city=Lisbon&apikey=made-up-api-key"))
+        .to eq("https://api.example.com/v2/events.json?size=200&page=0&city=Lisbon&apikey=[FILTERED]")
+    end
+
+    it "knows the names other services use, in their spellings" do
+      url = "https://api.example.com/v1/files?order_id=42&accessToken=made-up&client_secret=made-up&X-Amz-Signature=made-up&" \
+        "X-Amz-Expires=300&sig=made-up&user%5Bpassword%5D=made-up&key=made-up&sort_key=name&keyword=vans"
+
+      expect(described_class.safe_url(url)).to eq(
+        "https://api.example.com/v1/files?order_id=42&accessToken=[FILTERED]&client_secret=[FILTERED]&X-Amz-Signature=[FILTERED]&" \
+        "X-Amz-Expires=300&sig=[FILTERED]&user%5Bpassword%5D=[FILTERED]&key=[FILTERED]&sort_key=name&keyword=vans"
+      )
+    end
+
+    # Another service calls its key what it likes (appid, k, ...).
+    it "replaces a value that looks like a key, whatever it is called" do
+      url = "https://weather.example.com/data?q=Lisbon&appid=0123456789abcdef0123456789abcdef&k=AbCdEf0123456789GhIjKlMnOpQrStUvWx&" \
+        "jwt_like=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkYW5hIn0.c2lnbmF0dXJl&order=550e8400-e29b-41d4-a716-446655440000"
+
+      expect(described_class.safe_url(url)).to eq(
+        "https://weather.example.com/data?q=Lisbon&appid=[FILTERED]&k=[FILTERED]&jwt_like=[FILTERED]&order=550e8400-e29b-41d4-a716-446655440000"
+      )
+    end
+
+    it "replaces a value that holds a secret under its name, escaped or not" do
+      url = "https://api.example.com/login?next=https%3A%2F%2Fapp.example.com%2Fdone%3Ftoken%3Dmade-up-token&state=open"
+
+      expect(described_class.safe_url(url)).to eq("https://api.example.com/login?next=[FILTERED]&state=open")
+    end
+
+    it "replaces the values the app's filter_parameters name" do
+      app_filter_parameters([:passw, :email])
+
+      expect(described_class.safe_url("https://crm.example.com/contacts?email=dana@example.com&page=2;work_email=dana@example.com;size=5&sort=name"))
+        .to eq("https://crm.example.com/contacts?email=[FILTERED]&page=2;work_email=[FILTERED]&sort=name")
+    end
+
+    it "removes the credentials, also with an @ in the password" do
+      expect(described_class.safe_url("https://billing:made-up@password@api.example.com/v1/invoices?status=open"))
+        .to eq("https://api.example.com/v1/invoices?status=open")
+    end
+
+    it "removes the fragment" do
+      expect(described_class.safe_url("https://api.example.com/callback#access_token=made-up-token"))
+        .to eq("https://api.example.com/callback")
+    end
+
+    it "keeps a URL with nothing to hide as it is" do
+      ["https://api.example.com/v1/users/@me", "https://files.example.com/reports?uploads", "https://api.example.com/v1/items?debug&page="].each do |url|
+        expect(described_class.safe_url(url)).to eq(url)
+      end
+    end
+
+    it "takes a path as well as a full URL" do
+      expect(described_class.safe_url("/v1/geocode?q=Lisbon&key=made-up-api-key")).to eq("/v1/geocode?q=Lisbon&key=[FILTERED]")
+    end
+
+    it "is nil for no URL" do
+      expect(described_class.safe_url(nil)).to be_nil
+    end
+  end
+
+  describe "the URL a Net::HTTP request is recorded with" do
+    before { install_net_http_hook }
+
+    def recorded
+      Thread.current[:dead_bro_http_events].map { |event| event.values_at(:url, :path) }
+    end
+
+    it "has no secret in its query" do
+      with_http_server do |port|
+        Net::HTTP.get_response(URI("http://127.0.0.1:#{port}/v2/events.json?size=200&page=0&apikey=made-up-api-key"))
+
+        expect(recorded).to eq([["http://127.0.0.1:#{port}/v2/events.json?size=200&page=0&apikey=[FILTERED]", "/v2/events.json"]])
+      end
+    end
+
+    # As HTTParty builds its requests.
+    it "has none either when the request is built from a path" do
+      with_http_server do |port|
+        Net::HTTP.start("127.0.0.1", port) { |http| http.request(Net::HTTP::Get.new("/v1/geocode?q=Lisbon&key=made-up-api-key")) }
+
+        expect(recorded).to eq([["http://127.0.0.1:#{port}/v1/geocode?q=Lisbon&key=[FILTERED]", "/v1/geocode"]])
+      end
+    end
+
+    # URI.parse takes ASCII only.
+    it "hides the secrets of a path that doesn't make a URL" do
+      with_http_server do |port|
+        Net::HTTP.start("127.0.0.1", port) { |http| http.request(Net::HTTP::Get.new("/v1/search?q=café&key=made-up-api-key")) }
+
+        expect(recorded).to eq([[nil, "/v1/search?q=café&key=[FILTERED]"]])
+      end
+    end
+  end
+
+  describe ".install_typhoeus!" do
+    it "records a request's URL without its credentials and the secrets of its query" do
+      typhoeus_request = Class.new do
+        attr_reader :url, :options
+
+        def initialize(url)
+          @url = url
+          @options = {method: :get}
+        end
+
+        def run
+          Struct.new(:code).new(200)
+        end
+      end
+      stub_const("Typhoeus", Module.new.tap { |typhoeus| typhoeus.const_set(:Request, typhoeus_request) })
+      described_class.install_typhoeus!(DeadBro.client)
+
+      Typhoeus::Request.new("https://billing:made-up-password@api.example.com/v1/invoices?status=open&token=made-up-token").run
+
+      expect(Thread.current[:dead_bro_http_events].map { |event| event[:url] })
+        .to eq(["https://api.example.com/v1/invoices?status=open&token=[FILTERED]"])
+    end
+  end
+
   describe ".install_faraday!" do
     before do
       unless defined?(::Faraday)
@@ -100,6 +229,17 @@ RSpec.describe DeadBro::HttpInstrumentation do
       described_class.install_faraday!(DeadBro.client)
       conn = ::Faraday::Connection.new
       expect(conn.builder.handlers.map(&:klass)).to include(DeadBro::FaradayMiddleware)
+    end
+
+    it "records a request's URL without the secrets of its query" do
+      described_class.install_faraday!(DeadBro.client)
+      env_class = Struct.new(:url, :method)
+      adapter = ->(_env) { Struct.new(:status).new(200) }
+
+      DeadBro::FaradayMiddleware.new(adapter).call(env_class.new(URI("https://api.example.com/v1/rates?base=EUR&access_key=made-up-api-key"), :get))
+
+      expect(Thread.current[:dead_bro_http_events].map { |event| event.values_at(:url, :path) })
+        .to eq([["https://api.example.com/v1/rates?base=EUR&access_key=[FILTERED]", "/v1/rates"]])
     end
 
     # Recording runs in an ensure around the host's request, where anything that
