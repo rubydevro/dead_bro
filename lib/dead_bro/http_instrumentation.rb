@@ -49,7 +49,7 @@ module DeadBro
               is_es_host = DeadBro::HttpInstrumentation.elasticsearch_host?(host, port)
               # Skip localhost/internal only for non-ES hosts. ES on localhost (e.g. port 9200)
               # must still be tracked; only skip the deadbro backend itself.
-              skip_instrumentation = !is_es_host && uri && (uri.to_s.include?("localhost") || uri.to_s.include?("aberatii.com"))
+              skip_instrumentation = !is_es_host && uri && (uri.to_s.include?("localhost") || DeadBro::HttpInstrumentation.staging_request?(uri.to_s))
 
               tracking_start = Thread.current[DeadBro::TRACKING_START_TIME_KEY]
               start_offset_ms = tracking_start ? ((wall_start - tracking_start) * 1000.0).round(2) : nil
@@ -119,7 +119,7 @@ module DeadBro
 
               # Inside DeadBro's Faraday middleware, which records the request.
               skip_instrumentation = Thread.current[DeadBro::HttpInstrumentation::IN_FARADAY_KEY] ||
-                (req_url && (req_url.include?("localhost:3100/apm/v1/metrics") || req_url.include?("deadbro.aberatii.com/apm/v1/metrics")))
+                (req_url && (req_url.include?("localhost:3100/apm/v1/metrics") || DeadBro::HttpInstrumentation.staging_request?(req_url)))
 
               unless skip_instrumentation
                 payload = {
@@ -235,12 +235,62 @@ module DeadBro
     rescue
     end
 
+    # Scheme, host and port of STAGING_ENDPOINT (e.g. "https://staging.example.com"),
+    # or nil when it is unset or unusable. A value without a scheme gets https://;
+    # any path is dropped. Cached per value, since every outgoing request asks.
+    def self.staging_origin
+      raw = ENV["STAGING_ENDPOINT"].to_s.strip
+      cached = @staging_origin_cache
+      return cached[1] if cached && cached[0] == raw
+
+      origin = parse_staging_origin(raw)
+      @staging_origin_cache = [raw, origin]
+      origin
+    end
+
+    def self.parse_staging_origin(raw)
+      if raw.empty?
+        unless ENV["USE_STAGING_ENDPOINT"].to_s.empty?
+          staging_warning("USE_STAGING_ENDPOINT is no longer read; set STAGING_ENDPOINT to the staging URL. Sending to production.")
+        end
+        return
+      end
+
+      uri = URI.parse(raw.match?(%r{\A[a-z][a-z0-9+.-]*://}i) ? raw : "https://#{raw}")
+      unless uri.is_a?(URI::HTTP) && uri.host && !uri.host.empty?
+        staging_warning("STAGING_ENDPOINT #{raw.inspect} is not an http(s) URL. Sending to production.")
+        return
+      end
+
+      port = (uri.port == uri.default_port) ? "" : ":#{uri.port}"
+      "#{uri.scheme}://#{uri.host}#{port}"
+    rescue URI::InvalidURIError
+      staging_warning("STAGING_ENDPOINT #{raw.inspect} is not a valid URL. Sending to production.")
+      nil
+    end
+
+    def self.staging_warning(message)
+      DeadBro.logger.warn("[DeadBro] #{message}")
+    rescue
+    end
+
+    # Whether the URL goes to the STAGING_ENDPOINT host.
+    def self.staging_request?(url_str)
+      origin = staging_origin
+      return false if origin.nil? || url_str.nil?
+
+      host = URI.parse(url_str.to_s).host
+      !host.nil? && host.casecmp?(URI.parse(origin).host)
+    rescue URI::InvalidURIError
+      false
+    end
+
     # Whether DeadBro's Faraday middleware records the request: everything but
     # localhost and DeadBro's own endpoint, Elasticsearch hosts always.
     def self.faraday_records?(env)
       url = env.url
       url_str = url.to_s
-      elasticsearch_host?(url.host.to_s, url.port) || !(url_str.include?("localhost") || url_str.include?("aberatii.com"))
+      elasticsearch_host?(url.host.to_s, url.port) || !(url_str.include?("localhost") || staging_request?(url_str))
     rescue *DeadBro::CONTAINED_ERRORS
       false
     end
