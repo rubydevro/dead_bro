@@ -4,6 +4,7 @@ require "net/http"
 require "uri"
 require "json"
 require "timeout"
+require "dead_bro/http_instrumentation"
 
 module DeadBro
   class Client
@@ -152,12 +153,8 @@ module DeadBro
       end
     end
 
-    # Scheme and host from STAGING_ENDPOINT, when that variable is set.
     def staging_origin
-      endpoint = ENV["STAGING_ENDPOINT"]
-      return if endpoint.nil? || endpoint.empty?
-
-      endpoint.chomp("/")
+      DeadBro::HttpInstrumentation.staging_origin
     end
 
     def metric_body(event_name, payload)

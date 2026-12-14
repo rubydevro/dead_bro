@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+- **The staging endpoint is set with `STAGING_ENDPOINT`.** It takes the staging URL (for example `https://staging.example.com`) instead of the old on/off `USE_STAGING_ENDPOINT`, which is no longer read: a process that still sets only `USE_STAGING_ENDPOINT` logs a warning and sends to production. A value without a scheme gets `https://`, and any path is dropped. A value that is not an http(s) URL logs a warning and is ignored.
+- **Requests to the staging host are never tracked.** Net::HTTP, Faraday and Typhoeus all skip any request whose host is the `STAGING_ENDPOINT` host; Typhoeus used to skip only the metrics path. The host is compared exactly, so a URL that only mentions it, in a query string say, is tracked as before.
+
 ## [0.2.42] - 2026-12-01
 
 ### Fixed
