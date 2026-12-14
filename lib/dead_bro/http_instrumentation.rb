@@ -49,7 +49,7 @@ module DeadBro
               is_es_host = DeadBro::HttpInstrumentation.elasticsearch_host?(host, port)
               # Skip localhost/internal only for non-ES hosts. ES on localhost (e.g. port 9200)
               # must still be tracked; only skip the deadbro backend itself.
-              skip_instrumentation = !is_es_host && uri && (uri.to_s.include?("localhost") || uri.to_s.include?("aberatii.com"))
+              skip_instrumentation = !is_es_host && uri && (uri.to_s.include?("localhost") || DeadBro::HttpInstrumentation.staging_request?(uri.to_s))
 
               tracking_start = Thread.current[DeadBro::TRACKING_START_TIME_KEY]
               start_offset_ms = tracking_start ? ((wall_start - tracking_start) * 1000.0).round(2) : nil
@@ -118,7 +118,7 @@ module DeadBro
 
               # Inside DeadBro's Faraday middleware, which records the request.
               skip_instrumentation = Thread.current[DeadBro::HttpInstrumentation::IN_FARADAY_KEY] ||
-                (req_url && (req_url.include?("localhost:3100/apm/v1/metrics") || req_url.include?("deadbro.aberatii.com/apm/v1/metrics")))
+                (req_url && (req_url.include?("localhost:3100/apm/v1/metrics") || DeadBro::HttpInstrumentation.staging_metrics_request?(req_url)))
 
               unless skip_instrumentation
                 payload = {
@@ -234,12 +234,35 @@ module DeadBro
     rescue
     end
 
+    # Scheme and host from STAGING_ENDPOINT, when that variable is set.
+    def self.staging_origin
+      endpoint = ENV["STAGING_ENDPOINT"]
+      return if endpoint.nil? || endpoint.empty?
+
+      endpoint.chomp("/")
+    end
+
+    def self.staging_request?(url_str)
+      origin = staging_origin
+      return false if origin.nil? || url_str.nil?
+
+      host = URI.parse(origin).host
+      !host.nil? && !host.empty? && url_str.include?(host)
+    rescue URI::InvalidURIError
+      false
+    end
+
+    def self.staging_metrics_request?(url_str)
+      origin = staging_origin
+      !origin.nil? && !url_str.nil? && url_str.include?("#{origin}/apm/v1/metrics")
+    end
+
     # Whether DeadBro's Faraday middleware records the request: everything but
     # localhost and DeadBro's own endpoint, Elasticsearch hosts always.
     def self.faraday_records?(env)
       url = env.url
       url_str = url.to_s
-      elasticsearch_host?(url.host.to_s, url.port) || !(url_str.include?("localhost") || url_str.include?("aberatii.com"))
+      elasticsearch_host?(url.host.to_s, url.port) || !(url_str.include?("localhost") || staging_request?(url_str))
     rescue *DeadBro::CONTAINED_ERRORS
       false
     end

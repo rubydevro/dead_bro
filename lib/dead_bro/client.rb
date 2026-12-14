@@ -135,8 +135,8 @@ module DeadBro
     def metrics_endpoint_url
       if @configuration.ruby_dev
         "http://localhost:3100/apm/v1/metrics"
-      elsif ENV["USE_STAGING_ENDPOINT"] && !ENV["USE_STAGING_ENDPOINT"].empty?
-        "https://deadbro.aberatii.com/apm/v1/metrics"
+      elsif (origin = staging_origin)
+        "#{origin}/apm/v1/metrics"
       else
         "https://www.deadbro.com/apm/v1/metrics"
       end
@@ -145,11 +145,19 @@ module DeadBro
     def monitor_endpoint_url
       if @configuration.ruby_dev
         "http://localhost:3100/apm/v1/monitor"
-      elsif ENV["USE_STAGING_ENDPOINT"] && !ENV["USE_STAGING_ENDPOINT"].empty?
-        "https://deadbro.aberatii.com/apm/v1/monitor"
+      elsif (origin = staging_origin)
+        "#{origin}/apm/v1/monitor"
       else
         "https://www.deadbro.com/apm/v1/monitor"
       end
+    end
+
+    # Scheme and host from STAGING_ENDPOINT, when that variable is set.
+    def staging_origin
+      endpoint = ENV["STAGING_ENDPOINT"]
+      return if endpoint.nil? || endpoint.empty?
+
+      endpoint.chomp("/")
     end
 
     def metric_body(event_name, payload)
