@@ -17,6 +17,9 @@ module DeadBro
     def self.subscribe!(client: Client.new)
       # Snap GC state before the job runs so stop_request_tracking gets a valid diff
       ActiveSupport::Notifications.subscribe("perform_start.active_job") do |_name, _started, _finished, _unique_id, data|
+        # A job that can't be sent starts no tracking at all (see start_job_decision).
+        next unless start_job_decision(data[:job])
+
         # Picks the jobs sent as super samples.
         DeadBro::SuperSample.start_job(data[:job])
         DeadBro::GcTracker.start_request_tracking if defined?(DeadBro::GcTracker)
@@ -51,8 +54,22 @@ module DeadBro
         # for its payload here isn't cut either.
         super_sample = DeadBro::SuperSample.job?
 
+        # Decided when the job started. false: the gem was disabled or backing
+        # off then, so nothing was started for this job and there is nothing to
+        # build or release. nil: no perform_start was seen for this job (a
+        # backend that doesn't emit it, or an outer job whose inline inner job
+        # took the slot), so it is decided here, as it always was.
+        tracked = finish_job_decision(data[:job])
+        if tracked == false
+          heartbeat_if_disabled(client)
+          next
+        end
+
         begin
-          if DeadBro.configuration.skip_tracking?
+          # Also catches tracking turned off while the job ran: its payload
+          # would only be dropped by Client#post_metric.
+          unless DeadBro.configuration.tracking_enabled?
+            heartbeat_if_disabled(client)
             drain_job_tracking
             next
           end
@@ -193,6 +210,52 @@ module DeadBro
       end
     rescue
       # Never raise from instrumentation install
+    end
+
+    # The decision start_job_decision made for the job a thread is running.
+    JOB_DECISION_KEY = :dead_bro_job_decision
+
+    # Whether this job is tracked, decided once when it starts: only while the
+    # gem is enabled and not backing off (Configuration#tracking_enabled?).
+    # Client#post_metric drops everything otherwise, errors and super samples
+    # included, so a job that starts then records no SQL, dependencies,
+    # memory or GC data, and its payload (job arguments and all) is never
+    # built. Both perform_start listeners ask (JobSqlTrackingMiddleware first);
+    # the first one decides and the other gets the same answer.
+    #
+    # Sampling is not part of it: a sampled-out job that raises is still sent,
+    # with the SQL that led up to the error, so its tracking has to run. It is
+    # rolled when the job finishes, before anything is built for its payload.
+    def self.start_job_decision(job)
+      decision = Thread.current[JOB_DECISION_KEY]
+      return decision[1] if decision && decision[0].equal?(job)
+
+      tracked = DeadBro.configuration.tracking_enabled?
+      Thread.current[JOB_DECISION_KEY] = [job, tracked]
+      tracked
+    rescue *DeadBro::CONTAINED_ERRORS
+      false
+    end
+
+    # The decision made when this job started, cleared for the next job: true,
+    # false, or nil when none was made for it.
+    def self.finish_job_decision(job)
+      decision = Thread.current[JOB_DECISION_KEY]
+      return nil unless decision && decision[0].equal?(job)
+
+      Thread.current[JOB_DECISION_KEY] = nil
+      decision[1]
+    rescue *DeadBro::CONTAINED_ERRORS
+      nil
+    end
+
+    # While the gem is disabled remotely, a heartbeat at most once a minute
+    # lets the backend's next response turn tracking back on, as the request
+    # subscriber does: a process that only runs jobs would otherwise stay off.
+    def self.heartbeat_if_disabled(client)
+      return if DeadBro.configuration.enabled
+      client.post_heartbeat if DeadBro.configuration.heartbeat_due?
+    rescue *DeadBro::CONTAINED_ERRORS
     end
 
     # Release job-side thread-local tracking state when we've decided not to

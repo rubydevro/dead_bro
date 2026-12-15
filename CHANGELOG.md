@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Fixed
+- **A job built its whole payload while tracking was turned off.** With tracking off for the app in the dashboard (`enabled: false`), each job still recorded its SQL, outgoing requests, memory and GC readings and, when it finished, sanitized every argument and built the payload, only for the client to drop it. In DeadBro's own ingest job, whose arguments run to 13 KB, that was about 40% of the job's CPU. Whether a job will be sent is now decided when it starts (`perform_start.active_job`): while the gem is disabled or backing off (`skip_until`), nothing is tracked for it and no payload is built, its arguments untouched. A job that finishes after tracking was turned off is dropped before its payload is built, too. Requests get the same decision when they enter `SqlTrackingMiddleware`, which used to check only the back-off: a request that comes in while the gem is disabled records nothing. Before, it recorded everything and the subscriber threw it away.
+- **A process that only runs jobs stayed off after tracking was turned back on.** Only requests sent the once-a-minute heartbeat that brings the dashboard's settings back while the gem is disabled. Jobs now send it too.
+
+Sampling hasn't changed. It is still rolled when a request or job finishes, before anything is built for its payload, because a sampled-out request or job that raises is sent with the SQL that led up to the error. Errors and super samples are sent whatever the sample rate, as before. Nothing is sent while the gem is disabled, errors included: that was already so, since the client dropped them.
+
 ## [0.2.43] - 2026-12-02
 
 ### Fixed
