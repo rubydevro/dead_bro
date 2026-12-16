@@ -141,14 +141,32 @@ RSpec.describe "DeadBro's cost on the request thread" do
     dispatcher.run_jobs
 
     expect(posted.first["payload"].keys).to match_array(%w[
-      view_runtime_ms db_runtime_ms memory_usage gc_stats sql_count sql_queries transaction_events
+      view_runtime_ms db_runtime_ms memory_usage gc_stats sql_count sql_cached_count sql_queries transaction_events
       http_outgoing cache_events redis_events elasticsearch_events cache_hits cache_misses
       view_events view_performance memory_events memory_performance allocation_phases
       rack_duration_ms queue_duration_ms db_connection_wait_ms db_connection_checkouts gc_pressure
       ar_instantiation_count cpu_time_ms watch_events logs controller action format method path
       status started_at duration_ms host request_host rails_env process_kind params user_agent user_id
     ])
-    expect(posted.first["payload"]["gc_stats"].keys).to match_array(%w[count heap_allocated_pages heap_sorted_pages total_allocated_objects])
+    expect(posted.first["payload"]["gc_stats"].keys).to match_array(%w[count heap_allocated_pages heap_sorted_pages heap_live_slots total_allocated_objects])
+  end
+
+  it "builds a super sample with its own limits, though the request is over by then" do
+    allow(DeadBro::SuperSample).to receive(:draw?).and_return(true)
+    DeadBro::Subscriber.subscribe!(client: client)
+    note = "n" * 5_000
+    endpoint = lambda do |_env|
+      ActiveSupport::Notifications.instrument(DeadBro::Subscriber::EVENT_NAME,
+        controller: "OrdersController", action: "update", params: {"note" => note}, request: request) {}
+      [200, {}, ["ok"]]
+    end
+
+    DeadBro::SqlTrackingMiddleware.new(endpoint).call(env)
+    expect(DeadBro::SuperSample.request?).to be false
+    dispatcher.run_jobs
+
+    expect(posted.first["payload"]).to include("super_sample" => true, "params" => {"note" => note})
+    expect(DeadBro::SuperSample.request?).to be false
   end
 
   it "takes no leak-detection sample on the request thread, and at most one a minute" do

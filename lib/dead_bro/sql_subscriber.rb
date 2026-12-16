@@ -35,16 +35,8 @@ module DeadBro
     NORMALIZE_IN_RE      = /\bIN\s*\([^)]+\)/i.freeze
     NORMALIZE_SPACE_RE   = /\s+/.freeze
 
-    # Precompiled regexes used by sanitize_sql. Dynamic /.../i literals inside
-    # a hot-path method allocate a fresh Regexp on every call — pinning them
-    # here removes that allocation entirely.
-    SENSITIVE_KV_QUOTED_RE = /\b(password|token|secret|key|ssn|credit_card)\s*=\s*['"][^'"]*['"]/i
-    SENSITIVE_KV_BARE_RE   = /\b(password|token|secret|key|ssn|credit_card)\s*=\s*[^'",\s)]+/i
-    WHERE_EQ_QUOTED_RE     = /WHERE\s+[^=]+=\s*['"][^'"]*['"]/i
-    WHERE_EQ_QUOTED_INNER_RE = /=\s*['"][^'"]*['"]/
-    SANITIZE_MAX_LENGTH    = 1000
-    SANITIZE_SKIP_SENSITIVE_WHEN_NO_KEYWORDS = /password|token|secret|key|ssn|credit_card/i
-    SANITIZE_SKIP_WHERE_WHEN_NO_KEYWORD = /WHERE/i
+    # The length a statement is cut to before it is sent (see sanitize_sql).
+    SANITIZE_MAX_LENGTH = 1000
 
     # Rails' own adapters (MySQL, PostgreSQL, SQLite3, at least 7.1 through 8.1 —
     # the versions checked directly in this repo) log every transaction-control
@@ -124,7 +116,7 @@ module DeadBro
       return false unless current_queries_array.is_a?(Array)
 
       # Check count limit
-      return false if current_queries_array.length >= max_count
+      return false if current_queries_array.length >= DeadBro::SuperSample.limit(max_count)
 
       # Check time limit
       start_time = Thread.current[DeadBro::TRACKING_START_TIME_KEY]
@@ -157,16 +149,19 @@ module DeadBro
     def self.record_transaction_event(name, started, finished)
       current = current_txn_events_array
       return unless current
-      return if current.length >= MAX_TRACKED_TXN_EVENTS
+      return if current.length >= DeadBro::SuperSample.limit(MAX_TRACKED_TXN_EVENTS)
 
       tracking_start = Thread.current[DeadBro::TRACKING_START_TIME_KEY]
       start_offset_ms = tracking_start ? ((started - tracking_start) * 1000.0).round(2) : nil
 
-      current << {
+      event = {
         event: name,
         duration_ms: ((finished - started) * 1000.0).round(2),
         start_offset_ms: start_offset_ms
       }
+      parent_id = DeadBro::SpanTracker.current_id
+      event[:parent_id] = parent_id if parent_id
+      current << event
     rescue
       nil
     end
@@ -210,7 +205,7 @@ module DeadBro
         rescue
           500
         end
-        sanitized_sql  = sanitize_sql(original_sql)
+        sanitized_sql  = sanitize_sql(original_sql, data[:connection])
         captured_trace = (duration_ms >= threshold.to_f) ? capture_app_backtrace : []
 
         cc_stack     = Thread.current[THREAD_LOCAL_CALL_COUNTS_KEY]
@@ -258,7 +253,9 @@ module DeadBro
             agg[:n_plus_one]         = true if call_count >= N_PLUS_ONE_THRESHOLD
             agg[:backtrace]          = captured_trace if agg[:backtrace].empty? && !captured_trace.empty?
           else
-            aggregates_h[normalized_key] = {
+            agg = aggregates_h[normalized_key] = {
+              # What the request's span tree refers to this query by (ref).
+              id:                aggregates_h.size + 1,
               sql:               sanitized_sql,
               name:              data[:name],
               count:             1,
@@ -273,6 +270,7 @@ module DeadBro
               explain_plan:      nil
             }
           end
+          DeadBro::SpanTracker.sql(normalized_key, agg[:id], started, finished, agg_stack.length)
         end
 
         if should_continue_tracking?(current, MAX_TRACKED_QUERIES)
@@ -400,32 +398,44 @@ module DeadBro
       end
     end
 
-    def self.sanitize_sql(sql)
+    # The statement as it is sent: cut to its length cap, with its secrets
+    # replaced by "?" (see SqlObfuscator). connection: the one the statement
+    # ran on, which says how to read its literals.
+    def self.sanitize_sql(sql, connection = nil)
       return sql unless sql.is_a?(String)
 
       # Cap length first — most "expensive" queries from the app's perspective
       # are big UPDATE/INSERT with long literal blobs; don't burn regex time on
-      # those when we're going to truncate anyway.
-      sql = sql[0..SANITIZE_MAX_LENGTH] + "..." if sql.length > SANITIZE_MAX_LENGTH
-      # The regexes below raise on invalid UTF-8 (e.g. a binary literal inlined
-      # by an adapter without prepared statements).
+      # those when we're going to truncate anyway. A super sample's SQL is cut
+      # at a hundred times the length.
+      max_length = DeadBro::SuperSample.limit(SANITIZE_MAX_LENGTH)
+      cut = sql.length > max_length
+      sql = sql[0..max_length] if cut
+      # The patterns raise on invalid UTF-8 (e.g. a binary literal inlined by
+      # an adapter without prepared statements).
       sql = DeadBro::Sanitizer.string(sql)
+      sql = DeadBro::SqlObfuscator.obfuscate(sql, adapter_name(connection), cut: cut)
+      # Added after the secrets are replaced: a string the cut fell in is
+      # read up to the cut, and the statement still ends in the marker.
+      cut ? "#{sql}..." : sql
+    end
 
-      # Only scan for sensitive KV pairs if one of the keywords is actually
-      # present — saves two regex passes on the vast majority of queries.
-      if sql.match?(SANITIZE_SKIP_SENSITIVE_WHEN_NO_KEYWORDS)
-        sql = sql.gsub(SENSITIVE_KV_QUOTED_RE, '\1 = ?')
-        sql = sql.gsub(SENSITIVE_KV_BARE_RE, '\1 = ?')
+    # The adapter a statement ran on ("Mysql2", "PostgreSQL", ...). Rails 6.0+
+    # passes the connection in the event; without it, the adapter of the
+    # app's database. nil when neither is known.
+    def self.adapter_name(connection)
+      return connection.adapter_name if connection.respond_to?(:adapter_name)
+      return nil unless defined?(::ActiveRecord::Base)
+
+      # Neither of these checks a connection out of the pool.
+      base = ::ActiveRecord::Base
+      if base.respond_to?(:connection_db_config)
+        base.connection_db_config.adapter
+      elsif base.respond_to?(:connection_config)
+        base.connection_config[:adapter]
       end
-
-      # Same short-circuit for WHERE rewrite.
-      if sql.match?(SANITIZE_SKIP_WHERE_WHEN_NO_KEYWORD)
-        sql = sql.gsub(WHERE_EQ_QUOTED_RE) do |match|
-          match.gsub(WHERE_EQ_QUOTED_INNER_RE, "= ?")
-        end
-      end
-
-      sql
+    rescue *DeadBro::CONTAINED_ERRORS
+      nil
     end
 
     # Read-only statements we are willing to EXPLAIN. Everything else —
@@ -495,8 +505,11 @@ module DeadBro
             end
           end
         rescue => e
-          # Silently fail — don't let EXPLAIN break the application.
-          append_log_to_thread(main_thread, :debug, "Failed to capture EXPLAIN plan: #{e.message}")
+          # Silently fail — don't let EXPLAIN break the application. The
+          # database's message can quote the statement, values included, and
+          # the log entry is sent with the request.
+          message = DeadBro::SqlObfuscator.obfuscate(DeadBro::Sanitizer.string(e.message))
+          append_log_to_thread(main_thread, :debug, "Failed to capture EXPLAIN plan: #{message}")
           query_info[:explain_plan] = nil
         end
       end
@@ -511,15 +524,27 @@ module DeadBro
     # '' is SQL escaping for a single quote inside a literal.
     EXPLAIN_PLAN_QUOTED_LITERAL_RE = /'(?:[^']|'')*'/.freeze
 
+    # A plan line that repeats one of the statement's expressions, as its
+    # label, the expression and the estimates that may follow it:
+    # PostgreSQL's "Index Cond: (id = 42)", or
+    # "-> Filter: (users.id = 42)  (cost=0.35 rows=1)" in MySQL's tree format.
+    EXPLAIN_PLAN_EXPRESSION_LINE_RE = /^(.*?\b(?:Cond|Filter|Key|Call|Output): )(.*?)(\s+\(cost=.*)?$/
+
     # Plan text echoes the interpolated bind values in Filter / Index Cond
     # lines, bypassing sanitize_sql. Blank out quoted literals before the plan
-    # is shipped. (Bare numbers are left alone — indistinguishable from the
-    # plan's own cost/row estimates.)
+    # is shipped, and in the lines that repeat the statement's expressions the
+    # numbers a secret's column is compared with (see SqlObfuscator). The
+    # other numbers are kept: ids, and the plan's own cost/row estimates.
     def self.scrub_explain_plan(plan)
       return plan unless plan.is_a?(String)
-      plan.gsub(EXPLAIN_PLAN_QUOTED_LITERAL_RE, "?")
+
+      plan = plan.gsub(EXPLAIN_PLAN_QUOTED_LITERAL_RE, "?")
+      plan.gsub(EXPLAIN_PLAN_EXPRESSION_LINE_RE) do
+        line = Regexp.last_match
+        "#{line[1]}#{DeadBro::SqlObfuscator.obfuscate(line[2])}#{line[3]}"
+      end
     rescue
-      plan
+      nil # Never the plan with its values in it.
     end
 
     # Append a log entry directly to a specific thread's log storage
@@ -692,16 +717,18 @@ module DeadBro
 
     # Cheap app-only backtrace for the current query. Uses caller_locations
     # (lazy frame objects, no string allocations until we render) and keeps
-    # only frames under app/ (filtering vendor/). Returns at most N frames.
+    # only frames under app/ (filtering vendor/). Returns at most N frames of
+    # the nearest 100 (both a hundred times as many in a super sample).
     def self.capture_app_backtrace
-      locations = caller_locations(1, 100) || []
+      locations = caller_locations(1, DeadBro::SuperSample.limit(100)) || []
+      max_frames = DeadBro::SuperSample.limit(APP_BACKTRACE_MAX_FRAMES)
       frames = []
       locations.each do |loc|
         path = loc.path.to_s
         next unless path.include?("app/")
         next if path.include?("/vendor/")
         frames << "#{path}:#{loc.lineno}:in `#{loc.label}'".gsub(APP_BACKTRACE_SENSITIVE_RE, "/[FILTERED]/")
-        break if frames.length >= APP_BACKTRACE_MAX_FRAMES
+        break if frames.length >= max_frames
       end
       frames
     rescue

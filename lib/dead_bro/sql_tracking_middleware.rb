@@ -6,8 +6,18 @@ module DeadBro
       @app = app
     end
 
+    # Whether the request the thread is serving is tracked, decided when it
+    # enters this middleware (see #call). Read by Subscriber; nil outside it.
+    TRACKED_KEY = :dead_bro_request_tracked
+
     def call(env)
-      return @app.call(env) if DeadBro.configuration.skip_tracking?
+      # Decided once, before anything is recorded: a request that can't be
+      # sent (the gem disabled, as when tracking is turned off for the app in
+      # the dashboard, or backing off) starts no tracking, so no SQL, memory
+      # or GC data is recorded and Subscriber builds no payload for it.
+      tracked = tracking_enabled?
+      Thread.current[TRACKED_KEY] = tracked
+      return @app.call(env) unless tracked
 
       start_tracking(env)
       @app.call(env)
@@ -17,6 +27,12 @@ module DeadBro
 
     private
 
+    def tracking_enabled?
+      DeadBro.configuration.tracking_enabled?
+    rescue *DeadBro::CONTAINED_ERRORS
+      false
+    end
+
     # Setup and teardown both run inside the host's request: if either raised,
     # the host would get a 500 (or, from teardown, have its own response or
     # exception replaced by ours). Tracking is best-effort, the request is not.
@@ -24,6 +40,9 @@ module DeadBro
       # Capture rack entry time before any setup so middleware overhead is accurately measured.
       rack_entry = Time.now
       Thread.current[DeadBro::TRACKING_START_TIME_KEY] = rack_entry
+
+      # Before anything is recorded: a super sample has no limits from here on.
+      DeadBro::SuperSample.start_tracking
 
       # Queue time: gap between when the upstream proxy accepted the connection and when a Rack
       # worker picked it up. Heroku sets X-Request-Start as "t=<microseconds>"; nginx typically
@@ -37,6 +56,9 @@ module DeadBro
       if defined?(DeadBro::SqlSubscriber)
         DeadBro::SqlSubscriber.start_request_tracking
       end
+
+      # Start the span tree, measured from the same rack entry
+      DeadBro::SpanTracker.start_request(rack_entry) if defined?(DeadBro::SpanTracker)
 
       # Start cache tracking for this request
       if defined?(DeadBro::CacheSubscriber)
@@ -145,7 +167,13 @@ module DeadBro
       # Backstop for anything unforeseen above.
     ensure
       Thread.current[:dead_bro_alloc_active] = nil
+      Thread.current[TRACKED_KEY] = nil
       Thread.current[DeadBro::TRACKING_START_TIME_KEY] = nil
+      # Also for a drawn request that never reached a controller action.
+      DeadBro::SuperSample.finish_request
+      # Keeps the spans (and a payload held for the middleware chain) until
+      # the outermost middleware returns.
+      DeadBro::SpanTracker.stop_request if defined?(DeadBro::SpanTracker)
     end
 
     def parse_queue_start(env, rack_entry)

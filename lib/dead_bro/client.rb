@@ -4,9 +4,18 @@ require "net/http"
 require "uri"
 require "json"
 require "timeout"
+require "dead_bro/http_instrumentation"
 
 module DeadBro
   class Client
+    # Added to open_timeout + read_timeout to give an upload its overall
+    # deadline. read_timeout limits each wait for data, not the upload as a
+    # whole: if the socket's descriptor number ends up pointing at a regular
+    # file, every wait returns at once and Net::HTTP's read loop never ends.
+    # The padding leaves room for a large payload (a super sample) on a slow
+    # link. It bounds only the POST to DeadBro, never the request being tracked.
+    UPLOAD_DEADLINE_PADDING_SECONDS = 15
+
     # The job post_metric hands to the dispatcher. One small object is all the
     # host's request or job thread allocates for a metric; the payload is built
     # (when deferred), truncated, JSON-encoded and posted by the worker.
@@ -70,11 +79,17 @@ module DeadBro
       nil
     end
 
+    # Whether post_monitor_stats would send stats now. The monitor asks before
+    # collecting them, as collecting queries the job backend and the database.
+    def monitor_stats_wanted?
+      !@configuration.api_key.nil? &&
+        !!@configuration.enabled &&
+        !@configuration.skip_tracking? &&
+        !!@configuration.monitor_enabled
+    end
+
     def post_monitor_stats(payload)
-      return if @configuration.api_key.nil?
-      return unless @configuration.enabled
-      return if @configuration.skip_tracking?
-      return unless @configuration.monitor_enabled
+      return unless monitor_stats_wanted?
       return if circuit_open?
 
       body = {payload: payload, sent_at: Time.now.utc.iso8601, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
@@ -108,8 +123,8 @@ module DeadBro
     def metrics_endpoint_url
       if @configuration.ruby_dev
         "http://localhost:3100/apm/v1/metrics"
-      elsif ENV["USE_STAGING_ENDPOINT"] && !ENV["USE_STAGING_ENDPOINT"].empty?
-        "https://deadbro.aberatii.com/apm/v1/metrics"
+      elsif (origin = staging_origin)
+        "#{origin}/apm/v1/metrics"
       else
         "https://www.deadbro.com/apm/v1/metrics"
       end
@@ -118,11 +133,19 @@ module DeadBro
     def monitor_endpoint_url
       if @configuration.ruby_dev
         "http://localhost:3100/apm/v1/monitor"
-      elsif ENV["USE_STAGING_ENDPOINT"] && !ENV["USE_STAGING_ENDPOINT"].empty?
-        "https://deadbro.aberatii.com/apm/v1/monitor"
+      elsif (origin = staging_origin)
+        "#{origin}/apm/v1/monitor"
       else
         "https://www.deadbro.com/apm/v1/monitor"
       end
+    end
+
+    def staging_origin
+      DeadBro::HttpInstrumentation.staging_origin
+    end
+
+    def metric_body(event_name, payload, sent_at)
+      {event: event_name, payload: payload, sent_at: sent_at, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
     end
 
     # Hands the whole send — encoding included — to a dispatcher worker.
@@ -144,15 +167,32 @@ module DeadBro
 
       payload = truncate_payload_for_request(payload)
       sent_at = (queued_at ? Time.at(queued_at) : Time.now).utc.iso8601
-      body = {event: event_name, payload: payload, sent_at: sent_at, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
+      body = metric_body(event_name, payload, sent_at)
+      json = nil
 
-      send_request(url: metrics_endpoint_url, body: body, event_name: event_name, apply_settings: true)
+      # A super sample over the byte ceiling goes out with the usual limits,
+      # still marked, so the backend counts it and stops asking for more.
+      if payload.is_a?(Hash) && payload[:super_sample]
+        json = serialize(body)
+        return unless json
+
+        if json.bytesize > DeadBro::SuperSample::MAX_PAYLOAD_BYTES
+          payload = truncate_payload_for_request(payload, factor: 1).merge(super_sample_capped: true)
+          body = metric_body(event_name, payload, sent_at)
+          json = nil
+        end
+      end
+
+      send_request(url: metrics_endpoint_url, body: body, json: json, event_name: event_name, apply_settings: true)
     end
 
-    # Encodes body and POSTs it on the calling thread.
-    def send_request(url:, body:, event_name:, apply_settings: false, settings_header: true)
-      json = serialize(body)
+    # Encodes body and POSTs it on the calling thread. `json`: the body already
+    # serialized, when the caller had to measure it.
+    def send_request(url:, body:, event_name:, apply_settings: false, settings_header: true, json: nil)
+      json ||= serialize(body)
       return unless json
+      # Don't open a socket for ourselves while the host is short of files.
+      return if DeadBro::FdPressure.high?
 
       uri = URI.parse(url)
       http = Net::HTTP.new(uri.host, uri.port)
@@ -171,8 +211,8 @@ module DeadBro
       perform_request(http, request, event_name: event_name, apply_settings: apply_settings)
     end
 
-    # Must not raise: for request and job payloads this runs on the host's own
-    # thread. JSON.dump raises on any String that isn't valid UTF-8; the payload
+    # Must not raise: a payload that can't be encoded is counted, not lost
+    # without a trace. JSON.dump raises on any String that isn't valid UTF-8; the payload
     # builders scrub the fields known to carry raw request bytes, and this
     # catches whatever else slips through (a log line, a cache key, a job
     # argument) at the cost of one retry instead of the whole payload. Returns
@@ -197,7 +237,7 @@ module DeadBro
     end
 
     def perform_request(http, request, event_name:, apply_settings: false)
-      response = http.request(request)
+      response = Timeout.timeout(upload_deadline_seconds) { http.request(request) }
 
       if response
         if @circuit_breaker && @configuration.circuit_breaker_enabled
@@ -234,6 +274,10 @@ module DeadBro
       nil
     end
 
+    def upload_deadline_seconds
+      @configuration.open_timeout.to_f + @configuration.read_timeout.to_f + UPLOAD_DEADLINE_PADDING_SECONDS
+    end
+
     def apply_settings_from_response(response)
       return unless response.is_a?(Net::HTTPSuccess)
 
@@ -248,11 +292,14 @@ module DeadBro
       # Malformed response — ignore, settings stay as-is
     end
 
-    def truncate_payload_for_request(payload)
+    # A super sample has LIMIT_FACTOR times the room, unless `factor` says
+    # otherwise (1: the usual limits, for one over the byte ceiling).
+    def truncate_payload_for_request(payload, factor: nil)
       return payload unless payload.is_a?(Hash)
 
-      max_sql = @configuration.max_sql_queries_to_send
-      max_logs = @configuration.max_logs_to_send
+      factor ||= payload[:super_sample] ? DeadBro::SuperSample::LIMIT_FACTOR : 1
+      max_sql = @configuration.max_sql_queries_to_send * factor
+      max_logs = @configuration.max_logs_to_send * factor
 
       out = payload.dup
 

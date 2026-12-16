@@ -524,6 +524,35 @@ RSpec.describe DeadBro do
       expect(config.excluded_controller?("UsersController")).to be false
     end
 
+    it "never tracks the dead_bro_hub pages, whatever the exclusion list says" do
+      config = DeadBro::Configuration.new
+
+      expect(config.excluded_controller?("DeadBroHub::OverviewController", "show")).to be true
+      expect(config.excluded_controller?("DeadBroHub::ErrorsController")).to be true
+      expect(config.excluded_controller?("DeadBroHubby::Thing")).to be false
+
+      # Remote settings replace the whole list; the built-in exclusion must survive that.
+      config.apply_remote_settings("excluded_controllers" => [])
+      expect(config.excluded_controller?("DeadBroHub::QueriesController", "index")).to be true
+      expect(config.excluded_controller?("UsersController", "index")).to be false
+    end
+
+    it "never tracks any BroHub page, whatever the exclusion list says" do
+      config = DeadBro::Configuration.new
+
+      expect(config.excluded_controller?("BroHub::HomeController", "index")).to be true
+      expect(config.excluded_controller?("BroHub::AuditEventsController", "index")).to be true
+      expect(config.excluded_controller?("BroHub::Apm::EndpointsController", "index")).to be true
+      expect(config.excluded_controller?("BroHub::Safe::SessionsController", "show")).to be true
+      expect(config.excluded_controller?("BroHub::Env::ProposalsController")).to be true
+      expect(config.excluded_controller?("BroHub::Cache::KeysController", "index")).to be true
+      expect(config.excluded_controller?("BroHubby::Thing", "index")).to be false
+      expect(config.excluded_controller?("Admin::BroHub::Thing", "index")).to be false
+
+      config.apply_remote_settings("excluded_controllers" => [])
+      expect(config.excluded_controller?("BroHub::Apm::OverviewController", "show")).to be true
+    end
+
     it "excludes specified controller#action pairs" do
       config = DeadBro::Configuration.new
       config.excluded_controllers = [
@@ -594,8 +623,7 @@ RSpec.describe DeadBro do
 
       expect(sanitized[0]).to eq("normal_string")
       expect(sanitized[1]).to end_with("...")
-      expect(sanitized[2]).not_to have_key(:password)
-      expect(sanitized[2]).to have_key(:normal_key)
+      expect(sanitized[2]).to eq(password: "[FILTERED]", normal_key: "value")
       expect(sanitized[3].size).to eq(5)
     end
   end
@@ -794,6 +822,30 @@ RSpec.describe DeadBro do
 
       config.apply_remote_settings("enabled" => false)
       expect(config.enabled).to be false
+    end
+
+    it "takes report_routing_errors from the dashboard, off until it arrives" do
+      expect(config.report_routing_errors).to be false
+
+      config.apply_remote_settings("report_routing_errors" => true)
+      expect(config.report_routing_errors).to be true
+
+      config.apply_remote_settings("report_routing_errors" => false)
+      expect(config.report_routing_errors).to be false
+    end
+
+    it "turns middleware span recording off and on from the dashboard, never on over the app's own off" do
+      expect(config.middleware_spans_active?).to be true
+
+      config.apply_remote_settings("middleware_spans_enabled" => false)
+      expect(config.middleware_spans_active?).to be false
+      expect(config.middleware_spans_enabled).to be true
+
+      config.apply_remote_settings("middleware_spans_enabled" => true)
+      expect(config.middleware_spans_active?).to be true
+
+      config.middleware_spans_enabled = false
+      expect(config.middleware_spans_active?).to be false
     end
 
     it "never enables EXPLAIN capture remotely — local opt-in required" do
