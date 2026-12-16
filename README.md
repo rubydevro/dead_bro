@@ -303,6 +303,17 @@ The control plane job sends a single JSON payload roughly shaped like:
 
 Not all fields will be present in all environments; unsupported or unavailable metrics may be `null` or omitted, and any hard failures are captured in `error_class` / `error_message` fields per section.
 
+## Dropped Payloads
+
+The gem uploads from background threads with a bounded queue and never blocks the app to do it, so a payload can be dropped before it reaches DeadBro. Each process counts what it drops, by cause:
+
+- `queue_full` - the upload queue was full.
+- `unserializable` - the payload could not be serialized to JSON.
+- `stuck_upload` - the upload was stopped along with the worker thread that was stuck on it.
+
+The monitor thread reports the counts to DeadBro once a minute with a heartbeat: only what was dropped since its last report, and nothing while there is nothing new. It does so whether or not the monitor is on in the app's settings. DeadBro shows a warning on the application's Dashboard.
+
+`DeadBro.client.dropped_payloads` returns the counts of the current process since it started.
 
 ## One-Off Analysis with `DeadBro.analyze`
 

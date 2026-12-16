@@ -28,6 +28,17 @@ module DeadBro
       @failures_mutex.synchronize { @serialization_failures }
     end
 
+    # Payloads this process has dropped since it started, by cause: the
+    # dispatcher's queue was full, the payload couldn't be serialized, or its
+    # upload was stopped along with the stuck worker running it.
+    def dropped_payloads
+      {
+        queue_full: DeadBro::Dispatcher.dropped_count,
+        unserializable: serialization_failures,
+        stuck_upload: DeadBro::Dispatcher.stuck_count
+      }
+    end
+
     def post_metric(event_name:, payload:, force: false)
       return if @configuration.api_key.nil?
       return unless @configuration.enabled
@@ -63,15 +74,22 @@ module DeadBro
       nil
     end
 
-    def post_heartbeat(sync: false)
+    # `dropped_payloads`: the payloads the process dropped since its last
+    # report, by cause (see #dropped_payloads). With `sync`, returns true once
+    # DeadBro has answered the heartbeat with a success.
+    def post_heartbeat(sync: false, dropped_payloads: nil)
       return if @configuration.api_key.nil?
 
       @configuration.last_heartbeat_attempt_at = Time.now.utc
-      body = {event: "heartbeat", payload: {rails_env: DeadBro.env}, sent_at: Time.now.utc.iso8601, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
+      payload = {rails_env: DeadBro.env}
+      payload[:dropped_payloads] = dropped_payloads if dropped_payloads
+      body = {event: "heartbeat", payload: payload, sent_at: Time.now.utc.iso8601, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
 
       if sync
-        # Called from the monitor thread on startup — run inline so settings are
-        # applied before the first collection tick.
+        # Called from the monitor thread — run inline: on startup so settings
+        # are applied before the first collection tick, and for a report of
+        # dropped payloads because the dispatcher's queue is full when there
+        # are drops to report.
         json = serialize(body)
         return unless json
         return if DeadBro::FdPressure.high?
@@ -85,7 +103,8 @@ module DeadBro
         request["Content-Type"] = "application/json"
         request["Authorization"] = "Bearer #{@configuration.api_key}"
         request.body = json
-        perform_request(http, request, event_name: "heartbeat", apply_settings: true)
+        response = perform_request(http, request, event_name: "heartbeat", apply_settings: true)
+        return response.is_a?(Net::HTTPSuccess)
       else
         dispatch_request(
           url: metrics_endpoint_url,

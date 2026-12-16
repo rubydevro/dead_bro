@@ -10,9 +10,13 @@ module DeadBro
       @running = false
       @stop_mutex = Mutex.new
       @stop_cv = ConditionVariable.new
+      # The process's dropped payloads as of the last report DeadBro took.
+      @reported_drops = {}
     end
 
-    def start
+    # `after_fork`: the thread is starting again in a forked process (see
+    # #restart_after_fork).
+    def start(after_fork: false)
       # Live thread already running — nothing to do.
       return if @running && @thread&.alive?
 
@@ -25,17 +29,30 @@ module DeadBro
       @thread = Thread.new do
         Thread.current.abort_on_exception = false
 
-        # Fetch initial settings before the first collection tick so processes
-        # that haven't yet posted any metrics (e.g. Sidekiq at boot) still get
-        # monitor_enabled and other remote settings from the backend.
-        begin
-          @client.post_heartbeat(sync: true)
-        rescue => e
-          log_error("Error fetching initial settings: #{e.message}")
+        if after_fork
+          # The settings came over with the fork, and the first tick is a full
+          # interval away: a process forked for a single job is gone by then
+          # and sends nothing more than it did.
+          nap
+        else
+          # Fetch initial settings before the first collection tick so processes
+          # that haven't yet posted any metrics (e.g. Sidekiq at boot) still get
+          # monitor_enabled and other remote settings from the backend.
+          begin
+            @client.post_heartbeat(sync: true)
+          rescue => e
+            log_error("Error fetching initial settings: #{e.message}")
+          end
         end
 
         loop do
           break unless @running
+
+          begin
+            report_dropped_payloads
+          rescue => e
+            log_error("Error reporting dropped payloads: #{e.message}")
+          end
 
           begin
             # Only when the client would send the stats: with no API key
@@ -49,12 +66,7 @@ module DeadBro
             log_error("Error collecting stats: #{e.message}")
           end
 
-          # Interruptible sleep — stop() signals the CV so shutdown doesn't
-          # block up to a full minute. Still naps the full interval during
-          # normal operation.
-          @stop_mutex.synchronize do
-            @stop_cv.wait(@stop_mutex, SLEEP_INTERVAL_SECONDS) if @running
-          end
+          nap
         end
       end
 
@@ -68,7 +80,41 @@ module DeadBro
       @thread = nil
     end
 
+    # Threads don't survive a fork: a process forked from one where the
+    # monitor was running (a preloaded Puma or Unicorn worker) starts it
+    # again. What the parent had dropped is the parent's to report.
+    def restart_after_fork
+      @stop_mutex.synchronize do
+        next unless @running && !@thread&.alive?
+
+        @reported_drops = @client.dropped_payloads
+        start(after_fork: true)
+      end
+    end
+
     private
+
+    # Interruptible sleep — stop() signals the CV so shutdown doesn't block up
+    # to a full minute. Still naps the full interval during normal operation.
+    def nap
+      @stop_mutex.synchronize do
+        @stop_cv.wait(@stop_mutex, SLEEP_INTERVAL_SECONDS) if @running
+      end
+    end
+
+    # Tells DeadBro, with a heartbeat, how many payloads this process dropped
+    # since its last report: nothing is sent while there are none. The
+    # heartbeat goes out from this thread, and the counts are only taken as
+    # reported once DeadBro has answered it, so a report that didn't arrive
+    # is sent again with the next tick's.
+    def report_dropped_payloads
+      totals = @client.dropped_payloads
+      unreported = totals.to_h { |cause, total| [cause, total - @reported_drops.fetch(cause, 0)] }
+      unreported.select! { |_cause, count| count.positive? }
+      return if unreported.empty?
+
+      @reported_drops = totals if @client.post_heartbeat(sync: true, dropped_payloads: unreported)
+    end
 
     def collect_and_send_stats
       payload = {

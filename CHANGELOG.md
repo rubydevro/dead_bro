@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [0.2.44] - 2026-12-16
+
+### Added
+- **The payloads the gem drops are reported to DeadBro.** A payload is dropped when the upload queue is full, when it can't be serialized, or when its upload is stopped along with the stuck worker running it. The gem counted these and sent the counts nowhere. The monitor thread now sends them once a minute with a heartbeat, as `dropped_payloads` (`queue_full`, `unserializable`, `stuck_upload`): only what the process dropped since its last report, and nothing while there is nothing new. The heartbeat is posted from the monitor thread itself, since the upload queue is full when there are drops to report, and a report DeadBro didn't answer is sent again a minute later together with what was dropped since. It is sent whether or not the monitor is on in the app's settings. DeadBro shows a warning on the application's Dashboard. `DeadBro.client.dropped_payloads` returns the process's counts.
+
+### Fixed
+- **A forked process had no monitor thread.** Threads don't survive a fork, so in a worker forked from a preloaded app (Puma or Unicorn with `preload_app`) the monitor ran only in the parent. It now starts again in a forked process when that process sends its first payload, so a forked worker reports what it drops and, with the monitor on, its own stats. There it ticks for the first time a minute later and skips the heartbeat that fetches the settings at boot, which came over with the fork.
+
 ## [0.2.43] - 2026-12-02
 
 ### Fixed
