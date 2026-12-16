@@ -302,6 +302,17 @@ RSpec.describe "Deciding at the start whether a request or job is sent" do
       2.times { request }
     end
 
+    it "sends a heartbeat while backing off, once a minute, so the gem notices when the limit is lifted" do
+      config.api_key = "key"
+      config.skip_until = Time.now.utc + 600
+
+      expect(client).to receive(:post_heartbeat).once do
+        config.last_heartbeat_attempt_at = Time.now.utc
+      end
+
+      2.times { request }
+    end
+
     context "while the gem is enabled" do
       it "is sent with its SQL" do
         payload = request { 2.times { sql } }
