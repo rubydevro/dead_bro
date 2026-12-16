@@ -61,7 +61,7 @@ module DeadBro
         # took the slot), so it is decided here, as it always was.
         tracked = finish_job_decision(data[:job])
         if tracked == false
-          heartbeat_if_disabled(client)
+          heartbeat_if_not_tracking(client)
           next
         end
 
@@ -69,7 +69,7 @@ module DeadBro
           # Also catches tracking turned off while the job ran: its payload
           # would only be dropped by Client#post_metric.
           unless DeadBro.configuration.tracking_enabled?
-            heartbeat_if_disabled(client)
+            heartbeat_if_not_tracking(client)
             drain_job_tracking
             next
           end
@@ -249,11 +249,12 @@ module DeadBro
       nil
     end
 
-    # While the gem is disabled remotely, a heartbeat at most once a minute
-    # lets the backend's next response turn tracking back on, as the request
-    # subscriber does: a process that only runs jobs would otherwise stay off.
-    def self.heartbeat_if_disabled(client)
-      return if DeadBro.configuration.enabled
+    # While the gem is disabled remotely or backing off, a heartbeat at most
+    # once a minute lets the backend's next response turn tracking back on, as
+    # the request subscriber does: a process that only runs jobs would otherwise
+    # stay off, or wait out the whole back-off after the limit is lifted.
+    def self.heartbeat_if_not_tracking(client)
+      return if DeadBro.configuration.tracking_enabled?
       client.post_heartbeat if DeadBro.configuration.heartbeat_due?
     rescue *DeadBro::CONTAINED_ERRORS
     end

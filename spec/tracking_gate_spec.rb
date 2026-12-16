@@ -173,6 +173,17 @@ RSpec.describe "Deciding at the start whether a request or job is sent" do
       2.times { perform(job) }
     end
 
+    it "sends a heartbeat while backing off, once a minute, so the gem notices when the limit is lifted" do
+      config.api_key = "key"
+      config.skip_until = Time.now.utc + 600
+
+      expect(client).to receive(:post_heartbeat).once do
+        config.last_heartbeat_attempt_at = Time.now.utc
+      end
+
+      2.times { perform(job) }
+    end
+
     it "isn't sent when tracking was off as it started and on by its end" do
       config.enabled = false
       ActiveSupport::Notifications.instrument("perform_start.active_job", job: (import = job))
