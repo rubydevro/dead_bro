@@ -206,6 +206,8 @@ module DeadBro
         # no Rack middleware to reset thread-locals afterwards, so drain here.
         drain_job_tracking
       ensure
+        # A job run inside a tracked request leaves the request's recording on.
+        DeadBro::RailsLogs.stop unless Thread.current[DeadBro::SqlTrackingMiddleware::TRACKED_KEY]
         DeadBro::SuperSample.finish_job
       end
     rescue

@@ -12,6 +12,10 @@ module DeadBro
         # Clear logs for this job
         DeadBro.logger.clear
 
+        # Record what the job logs through Rails.logger (off unless the app's
+        # rails_logs_enabled setting is on)
+        DeadBro::RailsLogs.start
+
         # Set tracking start time once for all subscribers (before starting any tracking)
         Thread.current[DeadBro::TRACKING_START_TIME_KEY] = Time.now
 

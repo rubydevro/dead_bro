@@ -24,6 +24,13 @@ module DeadBro
     # (DeadBro::SuperSample) keeps a hundred times as many.
     MAX_LOG_ENTRIES = 500
 
+    # The longest line kept of what the app writes through Rails.logger (see
+    # #capture); a longer one is cut.
+    MAX_CAPTURED_LINE_LENGTH = 1_000
+
+    # Rails colors its own lines in development.
+    ANSI_COLOR = /\e\[[0-9;]*m/
+
     def initialize
       @thread_logs_key = :dead_bro_logs
       @thread_logs_dropped_key = :dead_bro_logs_dropped
@@ -69,6 +76,17 @@ module DeadBro
       Thread.current[@thread_logs_dropped_key] = 0
     end
 
+    # A line the app wrote through its own logger (see DeadBro::RailsLogs),
+    # kept with the lines written through this one. Not printed: the app's
+    # logger is writing it.
+    def capture(severity, message)
+      message = DeadBro::Sanitizer.string(message)
+      message = message.gsub(ANSI_COLOR, "") if message.include?("\e")
+      return unless message.match?(/\S/)
+
+      append(severity.to_s, DeadBro::SuperSample.cut(message, MAX_CAPTURED_LINE_LENGTH, "…"), Time.now.utc)
+    end
+
     private
 
     def log(severity, message)
@@ -76,21 +94,25 @@ module DeadBro
       # Messages often interpolate request data; scrubbed here so one bad byte
       # doesn't send the payload down the client's slow retry path.
       message = DeadBro::Sanitizer.string(message)
+      append(severity.to_s, message, timestamp)
 
+      # Print the message immediately. Not recorded on its way through the
+      # app's logger: it is already in the buffer.
+      DeadBro::RailsLogs.without_capture { print_log(severity, message, timestamp) }
+    end
+
+    def append(severity, message, timestamp)
       buffer = (Thread.current[@thread_logs_key] ||= [])
       if buffer.length >= DeadBro::SuperSample.limit(MAX_LOG_ENTRIES)
         Thread.current[@thread_logs_dropped_key] =
           (Thread.current[@thread_logs_dropped_key] || 0) + 1
       else
         buffer << {
-          sev: severity.to_s,
+          sev: severity,
           msg: message,
           time: timestamp.iso8601(3) # Include milliseconds for better precision
         }
       end
-
-      # Print the message immediately
-      print_log(severity, message, timestamp)
     end
 
     def print_log(severity, message, timestamp)

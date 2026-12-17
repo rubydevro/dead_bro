@@ -124,6 +124,8 @@ if defined?(Rails) && defined?(Rails::Railtie)
       # Insert SQL tracking middleware
       initializer "dead_bro.sql_tracking_middleware" do |app|
         require "dead_bro/sql_tracking_middleware"
+        # Loaded now: it and the job subscriber call it in an ensure, where a failed load would reach the app.
+        require "dead_bro/rails_logs"
         app.config.middleware.use(::DeadBro::SqlTrackingMiddleware)
       rescue
         # Never raise in Railtie init
