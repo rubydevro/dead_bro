@@ -264,6 +264,16 @@ module DeadBro
       Time.now.utc < t
     end
 
+    # Whether a request or job could be sent at all. Client#post_metric drops
+    # every metric, forced ones (errors, super samples) included, while the gem
+    # is disabled (as when tracking is turned off for the app in the dashboard)
+    # or backing off (skip_until). The middleware and the job start hook ask
+    # this before they start any tracking, so a request or job that can't be
+    # sent records no SQL, memory or GC data and builds no payload.
+    def tracking_enabled?
+      !!enabled && !skip_tracking?
+    end
+
     def watch_enabled?
       !!@watch_enabled
     end

@@ -1,5 +1,3 @@
-## [Unreleased]
-
 ## [0.2.45] - 2026-12-16
 
 ### Added
@@ -9,6 +7,14 @@
 - **A forked process had no monitor thread.** Threads don't survive a fork, so in a worker forked from a preloaded app (Puma or Unicorn with `preload_app`) the monitor ran only in the parent. It now starts again in a forked process when that process first sends a payload or drops one it can't serialize, whether or not tracking is on at that moment, so a forked worker reports what it drops and, with the monitor on, its own stats. There it ticks for the first time a minute later and skips the heartbeat that fetches the settings at boot, which came over with the fork.
 - **The monitor thread kept a database connection.** With the monitor on, the stats of Solid Queue, GoodJob and Delayed Job are read from the database, and the thread kept the connection it read them with while it waited for the next minute. An app whose connection pool is as large as its number of threads had one connection too few. The connection now goes back to the pool after each reading.
 - **CPU and network figures were wrong when several processes on a host sent stats.** Both are the change since the previous sample, and that sample was shared by every process on the host (in Redis or in a file in the temp directory), so a process measured only the time since another one's sample. Each process now keeps its previous sample to itself, in memory. The first stats after a boot have no CPU percentage or network rates.
+
+## [0.2.44] - 2026-12-16
+
+### Fixed
+- **A job built its whole payload while tracking was turned off.** With tracking off for the app in the dashboard (`enabled: false`), each job still recorded its SQL, outgoing requests, memory and GC readings and, when it finished, sanitized every argument and built the payload, only for the client to drop it. In DeadBro's own ingest job, whose arguments run to 13 KB, that was about 40% of the job's CPU. Whether a job will be sent is now decided when it starts (`perform_start.active_job`): while the gem is disabled or backing off (`skip_until`), nothing is tracked for it and no payload is built, its arguments untouched. A job that finishes after tracking was turned off is dropped before its payload is built, too. Requests get the same decision when they enter `SqlTrackingMiddleware`, which used to check only the back-off: a request that comes in while the gem is disabled records nothing. Before, it recorded everything and the subscriber threw it away.
+- **A process that only runs jobs stayed off after tracking was turned back on.** Only requests sent the once-a-minute heartbeat that brings the dashboard's settings back while the gem is disabled, or that ends the back-off (`skip_until`) early once the limit is lifted. Jobs now send it too, in both cases.
+
+Sampling hasn't changed. It is still rolled when a request or job finishes, before anything is built for its payload, because a sampled-out request or job that raises is sent with the SQL that led up to the error. Errors and super samples are sent whatever the sample rate, as before. Nothing is sent while the gem is disabled, errors included: that was already so, since the client dropped them.
 
 ## [0.2.43] - 2026-12-02
 

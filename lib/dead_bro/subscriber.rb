@@ -25,6 +25,15 @@ module DeadBro
         # this request is sent.
         DeadBro::SpanTracker.finish_action(started, finished)
 
+        # SqlTrackingMiddleware started no tracking for this request: the gem
+        # was disabled or backing off when it came in. Nothing to build or release,
+        # but either way a heartbeat, at most once a minute, lets the gem notice
+        # when tracking is turned back on or the limit is lifted.
+        if Thread.current[DeadBro::SqlTrackingMiddleware::TRACKED_KEY] == false
+          client.post_heartbeat if DeadBro.configuration.heartbeat_due?
+          next
+        end
+
         # When disabled remotely, fire a heartbeat at most once per minute so the gem
         # can detect when tracking has been re-enabled, then skip all tracking.
         unless DeadBro.configuration.enabled

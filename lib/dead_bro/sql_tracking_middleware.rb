@@ -6,8 +6,18 @@ module DeadBro
       @app = app
     end
 
+    # Whether the request the thread is serving is tracked, decided when it
+    # enters this middleware (see #call). Read by Subscriber; nil outside it.
+    TRACKED_KEY = :dead_bro_request_tracked
+
     def call(env)
-      return @app.call(env) if DeadBro.configuration.skip_tracking?
+      # Decided once, before anything is recorded: a request that can't be
+      # sent (the gem disabled, as when tracking is turned off for the app in
+      # the dashboard, or backing off) starts no tracking, so no SQL, memory
+      # or GC data is recorded and Subscriber builds no payload for it.
+      tracked = tracking_enabled?
+      Thread.current[TRACKED_KEY] = tracked
+      return @app.call(env) unless tracked
 
       start_tracking(env)
       @app.call(env)
@@ -16,6 +26,12 @@ module DeadBro
     end
 
     private
+
+    def tracking_enabled?
+      DeadBro.configuration.tracking_enabled?
+    rescue *DeadBro::CONTAINED_ERRORS
+      false
+    end
 
     # Setup and teardown both run inside the host's request: if either raised,
     # the host would get a 500 (or, from teardown, have its own response or
@@ -163,6 +179,7 @@ module DeadBro
       # Backstop for anything unforeseen above.
     ensure
       Thread.current[:dead_bro_alloc_active] = nil
+      Thread.current[TRACKED_KEY] = nil
       Thread.current[DeadBro::TRACKING_START_TIME_KEY] = nil
       # Also for a drawn request that never reached a controller action.
       DeadBro::SuperSample.finish_request
