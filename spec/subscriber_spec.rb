@@ -101,6 +101,93 @@ RSpec.describe DeadBro::Subscriber do
     end
   end
 
+  # Rails' process_action payload has no :request_id key: the id is on the
+  # request it carries.
+  describe ".safe_request_id" do
+    def request_with(id)
+      Struct.new(:request_id).new(id)
+    end
+
+    it "reads the id Rails gave the request" do
+      data = {request: request_with("5c1f0b6e-2a57-4b8f-9d3e-7a41c0e8f216")}
+
+      expect(described_class.safe_request_id(data)).to eq("5c1f0b6e-2a57-4b8f-9d3e-7a41c0e8f216")
+    end
+
+    it "reads it from the headers on Rails 6.0, which doesn't pass the request" do
+      data = {headers: {"action_dispatch.request_id" => "9f3a2c71-0d4e-4b1a-8c55-e2b7d6a90f13"}}
+
+      expect(described_class.safe_request_id(data)).to eq("9f3a2c71-0d4e-4b1a-8c55-e2b7d6a90f13")
+    end
+
+    it "is nil when the request has none" do
+      expect(described_class.safe_request_id({})).to be_nil
+      expect(described_class.safe_request_id({request: request_with(nil)})).to be_nil
+      expect(described_class.safe_request_id({request: request_with("")})).to be_nil
+    end
+
+    it "strips null bytes and keeps 255 characters" do
+      expect(described_class.safe_request_id({request: request_with("checkout\x00-41")})).to eq("checkout-41")
+      expect(described_class.safe_request_id({request: request_with("a" * 300)})).to eq("a" * 255)
+    end
+  end
+
+  describe "the request id in what is sent" do
+    let(:posted) { [] }
+    let(:client) do
+      instance_double(DeadBro::Client).tap do |double|
+        allow(double).to receive(:post_metric) { |**kwargs| posted << kwargs[:payload] }
+        allow(double).to receive(:post_heartbeat)
+      end
+    end
+    let(:request) do
+      double("ActionDispatch::Request", request_id: "5c1f0b6e-2a57-4b8f-9d3e-7a41c0e8f216", env: {},
+        filtered_path: "/orders/7", host: "shop.example.com", user_agent: "Mozilla/5.0")
+    end
+
+    before do
+      DeadBro.reset_configuration!
+      DeadBro.configuration.enabled = true
+      DeadBro.configuration.sample_rate = 100
+      ActiveSupport::Notifications.unsubscribe(described_class::EVENT_NAME)
+      Thread.current[DeadBro::SqlSubscriber::THREAD_LOCAL_EXPLAIN_PENDING_KEY] = nil
+      described_class.subscribe!(client: client)
+    end
+
+    after { ActiveSupport::Notifications.unsubscribe(described_class::EVENT_NAME) }
+
+    def process_action(**extra, &action)
+      ActiveSupport::Notifications.instrument(
+        described_class::EVENT_NAME,
+        controller: "OrdersController", action: "show", format: "html", method: "GET", status: 200,
+        path: "/orders/7", request: request, **extra
+      ) { action&.call }
+    rescue KeyError
+      # The action's own exception.
+    end
+
+    it "comes with a request" do
+      process_action
+
+      expect(posted.size).to eq(1)
+      expect(posted.first[:request_id]).to eq("5c1f0b6e-2a57-4b8f-9d3e-7a41c0e8f216")
+    end
+
+    it "comes with a request whose action raised" do
+      process_action { raise KeyError, "order_id" }
+
+      expect(posted.size).to eq(1)
+      expect(posted.first).to include(error: true, request_id: "5c1f0b6e-2a57-4b8f-9d3e-7a41c0e8f216")
+    end
+
+    it "goes into the memory sample kept for leak detection" do
+      expect(DeadBro::MemoryLeakDetector).to receive(:record_memory_sample)
+        .with(hash_including(request_id: "5c1f0b6e-2a57-4b8f-9d3e-7a41c0e8f216"))
+
+      process_action
+    end
+  end
+
   describe ".safe_params" do
     it "strips null bytes from param values" do
       data = { params: { "page" => "../../etc/passwd\x00.php" } }

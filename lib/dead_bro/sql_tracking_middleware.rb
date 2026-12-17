@@ -52,6 +52,10 @@ module DeadBro
       # Clear logs for this request
       DeadBro.logger.clear
 
+      # Record what the app logs through Rails.logger (off unless the app's
+      # rails_logs_enabled setting is on)
+      DeadBro::RailsLogs.start
+
       # Start SQL tracking for this request
       if defined?(DeadBro::SqlSubscriber)
         DeadBro::SqlSubscriber.start_request_tracking
@@ -178,6 +182,9 @@ module DeadBro
     rescue *DeadBro::CONTAINED_ERRORS
       # Backstop for anything unforeseen above.
     ensure
+      # Left on until here: the line Rails logs when the action has completed
+      # comes after Subscriber has built the request's payload.
+      DeadBro::RailsLogs.stop
       Thread.current[:dead_bro_alloc_active] = nil
       Thread.current[TRACKED_KEY] = nil
       Thread.current[DeadBro::TRACKING_START_TIME_KEY] = nil

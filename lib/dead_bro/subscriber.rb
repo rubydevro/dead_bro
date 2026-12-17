@@ -164,6 +164,8 @@ module DeadBro
         # One GC.stat read for both the leak-detection sample and the payload.
         end_gc_stats = gc_stats
 
+        request_id = safe_request_id(data)
+
         # Record memory sample for leak detection (only if memory tracking enabled)
         if DeadBro.configuration.memory_tracking_enabled
           DeadBro::MemoryLeakDetector.record_memory_sample({
@@ -171,7 +173,7 @@ module DeadBro
             gc_count: end_gc_stats[:count],
             heap_pages: end_gc_stats[:heap_allocated_pages],
             object_count: end_gc_stats[:heap_live_slots],
-            request_id: data[:request_id],
+            request_id: request_id,
             controller: data[:controller],
             action: data[:action]
           })
@@ -243,6 +245,7 @@ module DeadBro
               rails_env: DeadBro.env,
               host: DeadBro.safe_hostname,
               request_host: safe_request_host(data),
+              request_id: request_id,
               process_kind: DeadBro.process_kind,
               params: safe_params(data),
               user_agent: safe_user_agent(data),
@@ -274,6 +277,7 @@ module DeadBro
           duration_ms: duration_ms,
           host: DeadBro.safe_hostname,
           request_host: safe_request_host(data),
+          request_id: request_id,
           rails_env: DeadBro.env,
           process_kind: DeadBro.process_kind,
           params: safe_params(data),
@@ -599,6 +603,26 @@ module DeadBro
       host[0, 255]
     rescue
       ""
+    end
+
+    # The id Rails gave the request (ActionDispatch::RequestId): the
+    # X-Request-Id header it came in with, or one Rails generated. The response
+    # carries it in the same header and, with config.log_tags, so do the
+    # request's log lines. nil when the app runs without that middleware.
+    def self.safe_request_id(data)
+      request = data[:request]
+      raw =
+        if request.respond_to?(:request_id)
+          request.request_id
+        elsif data[:headers].respond_to?(:[])
+          # Rails 6.0 doesn't pass the request.
+          data[:headers]["action_dispatch.request_id"]
+        end
+
+      id = sanitize_string(raw)
+      id.empty? ? nil : id[0, 255]
+    rescue
+      nil
     end
 
     # A hundred times as long in a super sample.
