@@ -113,13 +113,12 @@ module DeadBro
       @workers = Array.new(@worker_count) { start_worker }
     end
 
-    # A pool booted in a forked process (a preloaded Puma or Unicorn worker)
-    # is the first sign of the fork there, and the monitor thread, which
+    # A pool is booted in a forked process (a preloaded Puma or Unicorn
+    # worker) when it first sends something, and the monitor thread, which
     # reports what this pool drops, stayed in the parent. Called without
     # @mutex held: the monitor reads this pool's counts.
     def restart_monitor
       DeadBro.monitor&.restart_after_fork
-    rescue
     end
 
     def start_worker

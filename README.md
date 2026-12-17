@@ -311,7 +311,7 @@ The gem uploads from background threads with a bounded queue and never blocks th
 - `unserializable` - the payload could not be serialized to JSON.
 - `stuck_upload` - the upload was stopped along with the worker thread that was stuck on it.
 
-The monitor thread reports the counts to DeadBro once a minute with a heartbeat: only what was dropped since its last report, and nothing while there is nothing new. It does so whether or not the monitor is on in the app's settings. DeadBro shows a warning on the application's Dashboard.
+The monitor thread reports the counts to DeadBro once a minute with a heartbeat: only what was dropped since its last report, and nothing while there is nothing new. It does so whether or not the monitor is on in the app's settings. A report that gets no answer is sent again with the same id, so it is counted once. DeadBro shows a warning on the application's Dashboard.
 
 `DeadBro.client.dropped_payloads` returns the counts of the current process since it started.
 

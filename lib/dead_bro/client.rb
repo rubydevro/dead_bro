@@ -74,9 +74,9 @@ module DeadBro
       nil
     end
 
-    # `dropped_payloads`: the payloads the process dropped since its last
-    # report, by cause (see #dropped_payloads). With `sync`, returns true once
-    # DeadBro has answered the heartbeat with a success.
+    # `dropped_payloads`: the monitor's report of the payloads the process
+    # dropped, by cause (see #dropped_payloads), with its id. With `sync`,
+    # returns true once DeadBro has answered the heartbeat with a success.
     def post_heartbeat(sync: false, dropped_payloads: nil)
       return if @configuration.api_key.nil?
 
@@ -232,7 +232,11 @@ module DeadBro
       record_serialization_failure
     end
 
+    # In a forked process this can come before anything was dispatched, so it
+    # starts the monitor again too, before the failure is counted (see
+    # Monitor#restart_after_fork).
     def record_serialization_failure
+      DeadBro.monitor&.restart_after_fork
       @failures_mutex.synchronize { @serialization_failures += 1 }
       nil
     end

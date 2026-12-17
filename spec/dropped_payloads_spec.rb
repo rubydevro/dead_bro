@@ -104,11 +104,12 @@ RSpec.describe "Dropped payloads" do
       it "sends them in the heartbeat's payload, without the dispatcher" do
         expect(DeadBro::Dispatcher).not_to receive(:instance)
 
-        client.post_heartbeat(sync: true, dropped_payloads: {queue_full: 37, stuck_upload: 1})
+        client.post_heartbeat(sync: true, dropped_payloads: {report_id: "c3b1f0de-7a52", queue_full: 37, stuck_upload: 1})
 
         expect(bodies.size).to eq(1)
         expect(bodies.first["event"]).to eq("heartbeat")
-        expect(bodies.first["payload"]).to include("dropped_payloads" => {"queue_full" => 37, "stuck_upload" => 1})
+        expect(bodies.first["payload"])
+          .to include("dropped_payloads" => {"report_id" => "c3b1f0de-7a52", "queue_full" => 37, "stuck_upload" => 1})
       end
 
       it "answers true once DeadBro has taken the heartbeat" do
@@ -145,7 +146,7 @@ RSpec.describe "Dropped payloads" do
   end
 
   # A preloaded Puma or Unicorn worker: the monitor thread stays in the
-  # parent, and the worker's first dispatch is the first sign of the fork.
+  # parent, and starts again when the worker first sends or drops something.
   describe "in a forked process", if: Process.respond_to?(:fork) do
     let(:client) do
       instance_double(DeadBro::Client, post_heartbeat: true, monitor_stats_wanted?: false,
@@ -220,6 +221,33 @@ RSpec.describe "Dropped payloads" do
       end
 
       expect(state).to eq("alive")
+    end
+
+    # It never reaches the dispatcher, so the process may not dispatch anything.
+    context "when it can't serialize its first payloads" do
+      let(:client) do
+        DeadBro.configuration.api_key = "test_key"
+        DeadBro::Client.new(DeadBro.configuration).tap { |client| allow(client).to receive(:post_heartbeat) }
+      end
+
+      def drop_unserializable
+        unserializable = Object.new
+        def unserializable.to_json(*)
+          raise NoMethodError, "undefined method for #<Tempfile>"
+        end
+        client.post_metric(event_name: "test", payload: {upload: unserializable})
+      end
+
+      it "starts the monitor again and reports them, without the parent's" do
+        2.times { drop_unserializable }
+
+        state = in_fork do
+          3.times { drop_unserializable }
+          "#{monitor_thread_alive?}, #{monitor.send(:build_report)&.dig(:payload, :unserializable).inspect} to report"
+        end
+
+        expect(state).to eq("alive, 3 to report")
+      end
     end
   end
 end

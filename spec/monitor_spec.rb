@@ -185,6 +185,22 @@ RSpec.describe DeadBro::Monitor do
       monitor.send(:report_dropped_payloads)
     end
 
+    # A report as post_heartbeat gets it: its id and the counts.
+    def report(counts)
+      {report_id: a_kind_of(String), **counts}
+    end
+
+    # What post_heartbeat answers at each tick (the last one repeats). Returns
+    # the reports it's given.
+    def answer_reports(client, *answers)
+      reports = []
+      allow(client).to receive(:post_heartbeat) do |dropped_payloads:, **|
+        reports << dropped_payloads
+        (answers.size > 1) ? answers.shift : answers.first
+      end
+      reports
+    end
+
     it "sends no heartbeat while nothing was dropped" do
       tick(monitor)
 
@@ -197,7 +213,7 @@ RSpec.describe DeadBro::Monitor do
       tick(monitor)
 
       expect(client).to have_received(:post_heartbeat)
-        .with(sync: true, dropped_payloads: {queue_full: 37, unserializable: 2, stuck_upload: 1})
+        .with(sync: true, dropped_payloads: report(queue_full: 37, unserializable: 2, stuck_upload: 1))
     end
 
     it "leaves out the causes with nothing new" do
@@ -205,7 +221,7 @@ RSpec.describe DeadBro::Monitor do
 
       tick(monitor)
 
-      expect(client).to have_received(:post_heartbeat).with(sync: true, dropped_payloads: {queue_full: 5})
+      expect(client).to have_received(:post_heartbeat).with(sync: true, dropped_payloads: report(queue_full: 5))
     end
 
     it "sends only what was dropped since the report DeadBro took" do
@@ -216,7 +232,7 @@ RSpec.describe DeadBro::Monitor do
       tick(monitor)
 
       expect(client).to have_received(:post_heartbeat)
-        .with(sync: true, dropped_payloads: {queue_full: 7, unserializable: 1})
+        .with(sync: true, dropped_payloads: report(queue_full: 7, unserializable: 1))
     end
 
     it "sends nothing more once everything is reported" do
@@ -229,17 +245,20 @@ RSpec.describe DeadBro::Monitor do
       expect(client).to have_received(:post_heartbeat).once
     end
 
-    # post_heartbeat answers nil near the open-file limit and false when
-    # DeadBro is unreachable or refuses the heartbeat.
-    it "sends a report DeadBro didn't take again, with what was dropped since" do
-      allow(client).to receive(:post_heartbeat).and_return(false, true)
+    # post_heartbeat answers nil near the open-file limit, and false when
+    # DeadBro is unreachable, refuses the heartbeat or answers too late. It has
+    # counted the report in the last case, and it counts an id once.
+    it "sends a report DeadBro didn't answer again as it was, and later drops with the next one" do
+      reports = answer_reports(client, false, nil, true)
       drops_per_tick(client, no_drops.merge(queue_full: 5), no_drops.merge(queue_full: 9))
 
-      tick(monitor)
-      tick(monitor)
+      4.times { tick(monitor) }
 
-      expect(client).to have_received(:post_heartbeat).with(sync: true, dropped_payloads: {queue_full: 5}).ordered
-      expect(client).to have_received(:post_heartbeat).with(sync: true, dropped_payloads: {queue_full: 9}).ordered
+      first, second, third, later = reports
+      expect(first).to match(report(queue_full: 5))
+      expect([second, third]).to all(eq(first))
+      expect(later).to match(report(queue_full: 4))
+      expect(later[:report_id]).not_to eq(first[:report_id])
     end
 
     it "reports on every tick, whether or not the monitor's stats are on" do
@@ -249,7 +268,7 @@ RSpec.describe DeadBro::Monitor do
 
       run_first_tick(monitor, asked)
 
-      expect(client).to have_received(:post_heartbeat).with(sync: true, dropped_payloads: {queue_full: 3})
+      expect(client).to have_received(:post_heartbeat).with(sync: true, dropped_payloads: report(queue_full: 3))
     end
 
     it "keeps the thread running when reporting fails" do
@@ -306,6 +325,17 @@ RSpec.describe DeadBro::Monitor do
       expect(Timeout.timeout(2) { asked.pop }).to be(true)
     end
 
+    # Tracking can be turned on again in the app's settings, and nothing else
+    # starts the thread in a forked process.
+    it "starts the thread while tracking is off" do
+      DeadBro.configuration.enabled = false
+      leave_thread_in_parent(monitor)
+
+      monitor.restart_after_fork
+
+      expect(monitor.instance_variable_get(:@thread)).to be_alive
+    end
+
     it "leaves what the parent had dropped for the parent to report" do
       allow(client).to receive(:dropped_payloads).and_return(no_drops.merge(queue_full: 40))
       leave_thread_in_parent(monitor)
@@ -315,6 +345,28 @@ RSpec.describe DeadBro::Monitor do
       monitor.send(:report_dropped_payloads)
 
       expect(client).not_to have_received(:post_heartbeat).with(hash_including(:dropped_payloads))
+    end
+
+    it "leaves a report the parent got no answer to for the parent to send again" do
+      allow(client).to receive(:post_heartbeat).and_return(false)
+      allow(client).to receive(:dropped_payloads).and_return(no_drops.merge(queue_full: 40))
+      monitor.send(:report_dropped_payloads)
+      leave_thread_in_parent(monitor)
+
+      monitor.restart_after_fork
+      monitor.stop
+      monitor.send(:report_dropped_payloads)
+
+      expect(client).to have_received(:post_heartbeat).once
+    end
+
+    it "doesn't raise when the thread can't be created" do
+      leave_thread_in_parent(monitor)
+      allow(Thread).to receive(:new).and_raise(ThreadError, "can't create Thread")
+      allow(monitor).to receive(:log_error)
+
+      expect { monitor.restart_after_fork }.not_to raise_error
+      expect(monitor).to have_received(:log_error).with(/Error restarting after a fork/)
     end
 
     it "leaves a live thread alone" do

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "securerandom"
+
 module DeadBro
   class Monitor
     SLEEP_INTERVAL_SECONDS = 60
@@ -10,8 +12,10 @@ module DeadBro
       @running = false
       @stop_mutex = Mutex.new
       @stop_cv = ConditionVariable.new
-      # The process's dropped payloads as of the last report DeadBro took.
+      # The process's dropped payloads as of the last report DeadBro took, and
+      # the report it hasn't answered yet.
       @reported_drops = {}
+      @pending_report = nil
     end
 
     # `after_fork`: the thread is starting again in a forked process (see
@@ -23,7 +27,9 @@ module DeadBro
       # Reset: handles post-fork where @running=true but the thread is dead.
       @running = false
 
-      return unless DeadBro.configuration.enabled
+      # A forked process gets its thread while tracking is off too: nothing
+      # would start it there later, when tracking is turned on again.
+      return unless after_fork || DeadBro.configuration.enabled
 
       @running = true
       @thread = Thread.new do
@@ -82,14 +88,19 @@ module DeadBro
 
     # Threads don't survive a fork: a process forked from one where the
     # monitor was running (a preloaded Puma or Unicorn worker) starts it
-    # again. What the parent had dropped is the parent's to report.
+    # again. What the parent had dropped is the parent's to report, so this
+    # has to come before the process counts a drop of its own. Must not raise:
+    # it's called on the host's threads.
     def restart_after_fork
       @stop_mutex.synchronize do
         next unless @running && !@thread&.alive?
 
         @reported_drops = @client.dropped_payloads
+        @pending_report = nil
         start(after_fork: true)
       end
+    rescue => e
+      log_error("Error restarting after a fork: #{e.message}")
     end
 
     private
@@ -102,18 +113,29 @@ module DeadBro
       end
     end
 
-    # Tells DeadBro, with a heartbeat, how many payloads this process dropped
-    # since its last report: nothing is sent while there are none. The
-    # heartbeat goes out from this thread, and the counts are only taken as
-    # reported once DeadBro has answered it, so a report that didn't arrive
-    # is sent again with the next tick's.
+    # Tells DeadBro, with a heartbeat from this thread, how many payloads the
+    # process dropped since its last report: nothing is sent while there are
+    # none. Without an answer the same report goes out again at the next tick.
+    # DeadBro may have counted it and only answered too late. It counts an id
+    # once, so the report has to stay as it was: later drops wait for the next.
     def report_dropped_payloads
+      @pending_report ||= build_report
+      return unless @pending_report
+      return unless @client.post_heartbeat(sync: true, dropped_payloads: @pending_report[:payload])
+
+      @reported_drops = @pending_report[:totals]
+      @pending_report = nil
+    end
+
+    # What was dropped since the last report, with an id, and the process's
+    # totals it brings DeadBro up to. nil when there is nothing new.
+    def build_report
       totals = @client.dropped_payloads
       unreported = totals.to_h { |cause, total| [cause, total - @reported_drops.fetch(cause, 0)] }
       unreported.select! { |_cause, count| count.positive? }
       return if unreported.empty?
 
-      @reported_drops = totals if @client.post_heartbeat(sync: true, dropped_payloads: unreported)
+      {totals: totals, payload: {report_id: SecureRandom.uuid, **unreported}}
     end
 
     def collect_and_send_stats
