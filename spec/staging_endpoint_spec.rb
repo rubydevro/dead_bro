@@ -64,13 +64,13 @@ RSpec.describe "STAGING_ENDPOINT" do
 
   describe "client endpoints" do
     it "use production when unset" do
-      expect(client.send(:metrics_endpoint_url)).to eq("https://www.deadbro.com/apm/v1/metrics")
+      expect(client.send(:metrics_endpoint_url)).to eq("https://www.deadbro.com/apm/v2/metrics")
       expect(client.send(:monitor_endpoint_url)).to eq("https://www.deadbro.com/apm/v1/monitor")
     end
 
     it "use the staging origin when set, even without a scheme" do
       ENV["STAGING_ENDPOINT"] = "staging.example.com/"
-      expect(client.send(:metrics_endpoint_url)).to eq("https://staging.example.com/apm/v1/metrics")
+      expect(client.send(:metrics_endpoint_url)).to eq("https://staging.example.com/apm/v2/metrics")
       expect(client.send(:monitor_endpoint_url)).to eq("https://staging.example.com/apm/v1/monitor")
     end
   end

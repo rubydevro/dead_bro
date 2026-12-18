@@ -10,7 +10,7 @@ RSpec.describe DeadBro::SpanTracker do
   let(:posted) { [] }
   let(:client) do
     instance_double(DeadBro::Client).tap do |double|
-      allow(double).to receive(:post_metric) { |**kwargs| posted << kwargs }
+      allow(double).to receive(:post_metric) { |**kwargs| posted << built(kwargs) }
       allow(double).to receive(:post_heartbeat)
     end
   end
@@ -180,6 +180,15 @@ RSpec.describe DeadBro::SpanTracker do
     expect(outer[:start_ms]).to be < 0 # outside the tracking window, which starts in SqlTrackingMiddleware
     expect(outer[:end_ms]).to be >= action[:end_ms]
     expect(outer[:total_ms]).to be >= action[:total_ms]
+  end
+
+  it "sends the tree as it was when the action ended, whatever the request runs before the worker encodes it" do
+    late_fetch = -> { fetch_miss("visits") {} }
+    app = DeadBro::SqlTrackingMiddleware.new(middleware(router { sql("SELECT * FROM posts") }, after: late_fetch))
+
+    app.call({})
+
+    expect(posted.first[:payload][:spans].map { |node| node[:kind] }).to eq(%w[action sql])
   end
 
   it "sends the error payload once the exception has left the middleware chain" do

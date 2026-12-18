@@ -67,7 +67,13 @@ module DeadBro
     end
 
     def start_job(job)
-      Thread.current[JOB_KEY] = draw? && needed?("#{job.class.name}#perform")
+      start_job_named(job.class.name)
+    end
+
+    # The same, for a job known by its class name: a native Sidekiq job is a
+    # hash, not an object of its class (SidekiqServerMiddleware).
+    def start_job_named(job_class_name)
+      Thread.current[JOB_KEY] = draw? && needed?("#{job_class_name}#perform")
     rescue *DeadBro::CONTAINED_ERRORS
     end
 
@@ -93,6 +99,20 @@ module DeadBro
     # higher limits (see .limit).
     def active?
       Thread.current[REQUEST_KEY] || Thread.current[JOB_KEY] || false
+    end
+
+    # Runs the block, which builds a request's payload on another thread (a
+    # dispatcher worker), with the limits the request had.
+    def building(super_sample)
+      return yield unless super_sample
+
+      previous = Thread.current[REQUEST_KEY]
+      begin
+        Thread.current[REQUEST_KEY] = true
+        yield
+      ensure
+        Thread.current[REQUEST_KEY] = previous
+      end
     end
 
     # A cap as it applies to what this thread records: LIMIT_FACTOR times

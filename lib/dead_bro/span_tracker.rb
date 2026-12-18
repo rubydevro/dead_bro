@@ -633,6 +633,9 @@ module DeadBro
         (ctx.pending ||= []) << [client, event_name, payload, action_name]
       else
         ctx&.finalize(action_name)
+        # The payload is encoded later, on a dispatcher worker, and what the
+        # request still runs after its action can add to the tree until then.
+        payload[:spans] = payload[:spans].map(&:dup) if ctx&.tracking? && payload[:spans]
         client.post_metric(event_name: event_name, payload: payload, force: true)
       end
     end
