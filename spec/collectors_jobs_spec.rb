@@ -4,6 +4,13 @@
 require "spec_helper"
 
 RSpec.describe DeadBro::Collectors::Jobs do
+  # A pool that hands out `connection` for a block. The collectors have to take
+  # it that way: they run in the monitor's thread, which would keep one from
+  # ActiveRecord::Base.connection between its ticks.
+  def pool_of(connection)
+    double("ConnectionPool").tap { |pool| allow(pool).to receive(:with_connection).and_yield(connection) }
+  end
+
   describe ".collect" do
     before do
       DeadBro.reset_configuration!
@@ -155,7 +162,7 @@ RSpec.describe DeadBro::Collectors::Jobs do
       stub_const("ActiveRecord", ar_module)
       stub_const("ActiveRecord::Base", base_class)
       allow(ActiveRecord::Base).to receive(:connected?).and_return(true)
-      allow(ActiveRecord::Base).to receive(:connection).and_return(connection)
+      allow(ActiveRecord::Base).to receive(:connection_pool).and_return(pool_of(connection))
       allow(connection).to receive(:table_exists?).and_return(true)
     end
 
@@ -191,7 +198,7 @@ RSpec.describe DeadBro::Collectors::Jobs do
       base_class = Class.new
       stub_const("ActiveRecord", ar_module)
       stub_const("ActiveRecord::Base", base_class)
-      allow(ActiveRecord::Base).to receive(:connection).and_return(connection)
+      allow(ActiveRecord::Base).to receive(:connection_pool).and_return(pool_of(connection))
     end
 
     it "collects job statistics" do
@@ -223,7 +230,7 @@ RSpec.describe DeadBro::Collectors::Jobs do
       stub_const("ActiveRecord", ar_module)
       stub_const("ActiveRecord::Base", base_class)
       allow(ActiveRecord::Base).to receive(:connected?).and_return(true)
-      allow(ActiveRecord::Base).to receive(:connection).and_return(connection)
+      allow(ActiveRecord::Base).to receive(:connection_pool).and_return(pool_of(connection))
       allow(connection).to receive(:table_exists?).and_return(true)
     end
 

@@ -38,6 +38,17 @@ module DeadBro
       @failures_mutex.synchronize { @serialization_failures }
     end
 
+    # Payloads this process has dropped since it started, by cause: the
+    # dispatcher's queue was full, the payload couldn't be serialized, or its
+    # upload was stopped along with the stuck worker running it.
+    def dropped_payloads
+      {
+        queue_full: DeadBro::Dispatcher.dropped_count,
+        unserializable: serialization_failures,
+        stuck_upload: DeadBro::Dispatcher.stuck_count
+      }
+    end
+
     # payload is a Hash, or an object whose #to_payload returns one (see
     # Subscriber::RequestCapture): that's called on the dispatcher worker, so
     # a payload can be assembled off the host's thread too.
@@ -56,17 +67,25 @@ module DeadBro
       nil
     end
 
-    def post_heartbeat(sync: false)
+    # `dropped_payloads`: the monitor's report of the payloads the process
+    # dropped, by cause (see #dropped_payloads), with its id. With `sync`,
+    # returns true once DeadBro has answered the heartbeat with a success.
+    def post_heartbeat(sync: false, dropped_payloads: nil)
       return if @configuration.api_key.nil?
 
       @configuration.last_heartbeat_attempt_at = Time.now.utc
-      body = {event: "heartbeat", payload: {rails_env: DeadBro.env}, sent_at: Time.now.utc.iso8601, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
+      payload = {rails_env: DeadBro.env}
+      payload[:dropped_payloads] = dropped_payloads if dropped_payloads
+      body = {event: "heartbeat", payload: payload, sent_at: Time.now.utc.iso8601, revision: @configuration.resolve_deploy_id, gem_version: DeadBro::VERSION}
 
       if sync
-        # Called from the monitor thread on startup — run inline so settings are
-        # applied before the first collection tick.
-        send_request(url: metrics_endpoint_url, body: body, event_name: "heartbeat",
+        # Called from the monitor thread — run inline: on startup so settings
+        # are applied before the first collection tick, and for a report of
+        # dropped payloads because the dispatcher's queue is full when there
+        # are drops to report. Returns true once DeadBro answered with a success.
+        response = send_request(url: metrics_endpoint_url, body: body, event_name: "heartbeat",
           apply_settings: true, settings_header: false)
+        return response.is_a?(Net::HTTPSuccess)
       else
         dispatch_request(
           url: metrics_endpoint_url,
@@ -231,7 +250,11 @@ module DeadBro
       record_serialization_failure
     end
 
+    # In a forked process this can come before anything was dispatched, so it
+    # starts the monitor again too, before the failure is counted (see
+    # Monitor#restart_after_fork).
     def record_serialization_failure
+      DeadBro.monitor&.restart_after_fork
       @failures_mutex.synchronize { @serialization_failures += 1 }
       nil
     end

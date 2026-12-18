@@ -27,6 +27,16 @@ module DeadBro
         @instance = nil
       end
 
+      # The process's counts, read without booting a pool in a process that
+      # never dispatched anything (a console, a rake task, a preloading master).
+      def dropped_count
+        @instance ? @instance.dropped_count : 0
+      end
+
+      def stuck_count
+        @instance ? @instance.stuck_count : 0
+      end
+
       # Test hook — when true, `dispatch` runs the block inline on the caller
       # thread instead of handing it to a worker. Keeps specs deterministic
       # without having to stub `Thread.new` or poll for queue drain.
@@ -41,6 +51,7 @@ module DeadBro
       @stuck = 0
       @shutting_down = false
       boot_workers(Process.pid)
+      restart_monitor
       install_at_exit_hook
     end
 
@@ -105,6 +116,14 @@ module DeadBro
       @workers = Array.new(@worker_count) { start_worker }
     end
 
+    # A pool is booted in a forked process (a preloaded Puma or Unicorn
+    # worker) when it first sends something, and the monitor thread, which
+    # reports what this pool drops, stayed in the parent. Called without
+    # @mutex held: the monitor reads this pool's counts.
+    def restart_monitor
+      DeadBro.monitor&.restart_after_fork
+    end
+
     def start_worker
       t = Thread.new { run }
       begin
@@ -120,12 +139,14 @@ module DeadBro
     def ensure_workers_alive!
       return if pool_healthy?
 
+      forked = false
       @mutex.synchronize do
         return if pool_healthy?
 
         if @pid != Process.pid || @workers.nil?
           # Post-fork (new PID) — bring up a fresh pool.
           boot_workers(Process.pid)
+          forked = true
         else
           @workers = @workers.map do |t|
             if !t.alive?
@@ -144,6 +165,7 @@ module DeadBro
         end
         @shutting_down = false
       end
+      restart_monitor if forked
     end
 
     def pool_healthy?

@@ -1,3 +1,13 @@
+## [0.3.3] - 2026-12-18
+
+### Added
+- **The payloads the gem drops are reported to DeadBro.** A payload is dropped when the upload queue is full, when it can't be serialized, or when its upload is stopped along with the stuck worker running it. The gem counted these and sent the counts nowhere. The monitor thread now sends them once a minute with a heartbeat, as `dropped_payloads` (`queue_full`, `unserializable`, `stuck_upload`): only what the process dropped since its last report, and nothing while there is nothing new. The heartbeat is posted from the monitor thread itself, since the upload queue is full when there are drops to report. A report DeadBro didn't answer is sent again a minute later, unchanged and with the same `report_id`, so one that DeadBro counted but answered too late is counted once; what was dropped since goes with the next report. Reports are sent whether or not the monitor is on in the app's settings. DeadBro shows a warning on the application's Dashboard. `DeadBro.client.dropped_payloads` returns the process's counts.
+
+### Fixed
+- **A forked process had no monitor thread.** Threads don't survive a fork, so in a worker forked from a preloaded app (Puma or Unicorn with `preload_app`) the monitor ran only in the parent. It now starts again in a forked process when that process first sends a payload or drops one it can't serialize, whether or not tracking is on at that moment, so a forked worker reports what it drops and, with the monitor on, its own stats. There it ticks for the first time a minute later and skips the heartbeat that fetches the settings at boot, which came over with the fork.
+- **The monitor thread kept a database connection.** With the monitor on, the stats of Solid Queue, GoodJob and Delayed Job are read from the database, and the thread kept the connection it read them with while it waited for the next minute. An app whose connection pool is as large as its number of threads had one connection too few. The connection now goes back to the pool after each reading.
+- **CPU and network figures were wrong when several processes on a host sent stats.** Both are the change since the previous sample, and that sample was shared by every process on the host (in Redis or in a file in the temp directory), so a process measured only the time since another one's sample. Each process now keeps its previous sample to itself, in memory. The first stats after a boot have no CPU percentage or network rates.
+
 ## [0.3.2] - 2026-12-18
 
 ### Changed
