@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.3.1] - 2026-12-18
 
 ### Fixed
 - **A job run whose exception `retry_on` or `discard_on` handled is now reported as failed, not completed.** ActiveJob rescues those exceptions inside `perform_now`, so `perform.active_job` finishes without one and every handled attempt used to arrive as a success (the known limitation noted under 0.2.32). The gem now subscribes to `enqueue_retry.active_job`, `retry_stopped.active_job` and `discard.active_job`, which fire inside that rescue, and reports the run with `status: "failed"`, the exception (class, message, backtrace, fingerprint, cause chain) and a new `error_handling` field: `"retried"`, `"retries_exhausted"` or `"discarded"`. Like every failure it ships regardless of sampling. DeadBro shows a `"retried"` attempt and a `"discarded"` run as runs of the job, with what they raised, rather than as errors: neither creates an error, counts toward the monthly error limit or fires an error alert, and only a `"retries_exhausted"` run counts as failed. A custom `rescue_from` handler instruments nothing and still reports `"completed"`.
