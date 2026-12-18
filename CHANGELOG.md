@@ -1,4 +1,4 @@
-## [0.2.45] - 2026-12-16
+## [0.3.2] - 2026-12-18
 
 ### Changed
 - **DeadBro does much less work on the host's request thread, so its per-request time and allocations are significantly lower.** The `process_action.action_controller` listener now only collects: it takes what the request's trackers recorded off their thread-locals and hands it to the dispatcher. Building the payload (sorting the SQL and view aggregates, the view analysis, sanitizing and truncating params, user agent and host), the JSON encoding and setting up the HTTP request all run on the dispatcher worker, as heartbeats and monitor stats now do too. `sent_at` is still the time the metric was reported, not the time the worker sent it.
@@ -6,6 +6,29 @@
 - **GC counters are read with single-key `GC.stat(:key)` calls,** which allocate nothing: one snapshot when the request starts and one when it ends, shared by `gc_pressure`, `gc_stats` and the memory metrics. Before, the full `GC.stat` Hash was built several times per request and for every query.
 - Request setup no longer allocates for what a request doesn't use: the log buffer, `DeadBro.watch` spans (unless `watch_enabled`), per-phase allocation state and the per-request SQL frames are created by their first use, and cache/Redis/Elasticsearch/HTTP event buffers that stayed empty are reused by the next request on the thread.
 - Looking up the signed-in user no longer copies the Rack env, or raises and rescues a `NoMethodError` on every request where nobody is signed in. The user id reported is the same.
+
+## [0.3.1] - 2026-12-18
+
+### Fixed
+- **A job run whose exception `retry_on` or `discard_on` handled is now reported as failed, not completed.** ActiveJob rescues those exceptions inside `perform_now`, so `perform.active_job` finishes without one and every handled attempt used to arrive as a success (the known limitation noted under 0.2.32). The gem now subscribes to `enqueue_retry.active_job`, `retry_stopped.active_job` and `discard.active_job`, which fire inside that rescue, and reports the run with `status: "failed"`, the exception (class, message, backtrace, fingerprint, cause chain) and a new `error_handling` field: `"retried"`, `"retries_exhausted"` or `"discarded"`. Like every failure it ships regardless of sampling. DeadBro shows a `"retried"` attempt and a `"discarded"` run as runs of the job, with what they raised, rather than as errors: neither creates an error, counts toward the monthly error limit or fires an error alert, and only a `"retries_exhausted"` run counts as failed. A custom `rescue_from` handler instruments nothing and still reports `"completed"`.
+- **Jobs that include `Sidekiq::Job` directly are now tracked.** They never go through ActiveJob, so no run of theirs, successful or failed, was reported. A Sidekiq server middleware (installed automatically in the Sidekiq process) now reports each run as event `perform.sidekiq` with the same payload as an ActiveJob run: SQL, dependencies, memory, queue wait from `enqueued_at` (float seconds or Sidekiq 8's integer milliseconds), and the exception when the run raised — which is re-raised untouched. ActiveJob jobs that Sidekiq runs are skipped by the middleware and reported by `perform.active_job` as before, so no run is reported twice.
+- **A job still running when Sidekiq shuts down is no longer reported as failed.** When its shutdown timeout runs out, Sidekiq raises `Sidekiq::Shutdown` into the jobs still running and pushes them back onto the queue, to run again after the restart. `perform.active_job` (and the new Sidekiq middleware) reported each of those as a failed run with a `Sidekiq::Shutdown` error, on every deploy that caught a long job. A run whose exception is `Sidekiq::Shutdown`, or was raised while handling one, is now not reported at all; its rerun is.
+- **Job arguments that look like a secret or an e-mail address are sent as `[FILTERED]`.** A hash argument is filtered by its keys, but a positional one has no key, so `UserMailer.welcome("ana@example.com")` or `SyncJob.perform_later(api_token)` sent the value as it was. A string argument is now hidden when it holds an e-mail address, or looks like a key, a token, a JWT, a password hash or a URL with credentials: the same test SQL values and outgoing URLs go through. Other strings (ids, names, states) are sent as before. This covers the native Sidekiq jobs above, whose arguments are all positional, and ActiveJob arguments alike.
+
+### Known limitations
+- An ActiveJob performed inline (`perform_now`) inside a native Sidekiq job starts and stops the per-job tracking on its own, so the outer run is reported without the HTTP, cache and view data recorded before and during the inner one. The same is true of any job performed inline inside another.
+
+## [0.3.0] - 2026-12-18
+
+### Changed
+- **Requests, jobs, errors and heartbeats are sent to a new endpoint, `/apm/v2/metrics`.** The body the gem sends and the answer it gets back are the same as with `/apm/v1/metrics`, so nothing in the app's configuration changes. What differs is the work DeadBro does before it answers:
+  - It finds the application, its environments and the account's limits in a cache, instead of looking them up in its database on every upload.
+  - It queues the body as it arrived, instead of parsing it into request params, copying it and serializing it again.
+
+  An upload is answered sooner, so the gem's two upload threads get through their queue faster and drop fewer payloads under load. In DeadBro's own tests, an upload with 200 SQL queries was answered about ten times faster, with no database query.
+- Settings changed in the dashboard reach the gem as before, with the next answer after the change. In rare cases, such as a change saved while DeadBro is reloading the application, they can take up to a minute.
+- The monitor's stats still go to `/apm/v1/monitor`. Older gems keep sending to `/apm/v1/metrics`, which is unchanged.
+- With `ruby_dev` or `STAGING_ENDPOINT`, the gem sends to that server's `/apm/v2/metrics`, so that server needs a DeadBro version that has the endpoint.
 
 ## [0.2.44] - 2026-12-16
 

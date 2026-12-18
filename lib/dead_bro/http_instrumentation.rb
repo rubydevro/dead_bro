@@ -119,7 +119,7 @@ module DeadBro
 
               # Inside DeadBro's Faraday middleware, which records the request.
               skip_instrumentation = Thread.current[DeadBro::HttpInstrumentation::IN_FARADAY_KEY] ||
-                (req_url && (req_url.include?("localhost:3100/apm/v1/metrics") || DeadBro::HttpInstrumentation.staging_request?(req_url)))
+                (req_url && (req_url.include?("localhost:3100/apm/v2/metrics") || DeadBro::HttpInstrumentation.staging_request?(req_url)))
 
               unless skip_instrumentation
                 payload = {

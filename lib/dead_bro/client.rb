@@ -122,11 +122,11 @@ module DeadBro
 
     def metrics_endpoint_url
       if @configuration.ruby_dev
-        "http://localhost:3100/apm/v1/metrics"
+        "http://localhost:3100/apm/v2/metrics"
       elsif (origin = staging_origin)
-        "#{origin}/apm/v1/metrics"
+        "#{origin}/apm/v2/metrics"
       else
-        "https://www.deadbro.com/apm/v1/metrics"
+        "https://www.deadbro.com/apm/v2/metrics"
       end
     end
 

@@ -295,7 +295,7 @@ RSpec.describe DeadBro do
 
       # Mock HTTP request
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "localhost", port: 3100, scheme: "http", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "localhost", port: 3100, scheme: "http", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -304,7 +304,7 @@ RSpec.describe DeadBro do
       allow(http_double).to receive(:request).and_return(double("Response", code: "202"))
 
       # Should use dev endpoint
-      expect(URI).to receive(:parse).with("http://localhost:3100/apm/v1/metrics")
+      expect(URI).to receive(:parse).with("http://localhost:3100/apm/v2/metrics")
 
       client.post_metric(event_name: "test", payload: {})
     end
@@ -345,7 +345,7 @@ RSpec.describe DeadBro do
 
     it "handles HTTP request failures" do
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -361,7 +361,7 @@ RSpec.describe DeadBro do
       config.settings_received_at = Time.utc(2025, 6, 1, 10, 30, 45)
       captured_request = nil
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -387,7 +387,7 @@ RSpec.describe DeadBro do
 
     it "applies remote settings from a successful JSON response body" do
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -413,7 +413,7 @@ RSpec.describe DeadBro do
     it "records last_heartbeat_at only after a successful heartbeat response" do
       config.enabled = false
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -436,7 +436,7 @@ RSpec.describe DeadBro do
 
     it "does not set last_heartbeat_at when the heartbeat response is not successful" do
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -459,7 +459,7 @@ RSpec.describe DeadBro do
 
     it "arms skip_until until ~10 minutes after HTTP 507" do
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -485,7 +485,7 @@ RSpec.describe DeadBro do
       config.skip_until = Time.utc(2025, 9, 1, 13, 0, 0)
 
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
