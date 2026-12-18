@@ -515,15 +515,15 @@ RSpec.describe DeadBro::SuperSample do
 
     it "a job's arguments, with their sensitive keys still filtered" do
       options = (1..25).to_h { |i| ["option_#{i}", i] }
-      arguments = ["a" * 300, options.merge("password" => "correct horse"), (1..8).to_a] + Array.new(9) { |i| "extra #{i}" }
+      arguments = ["x" * 300, options.merge("password" => "correct horse"), (1..8).to_a] + Array.new(9) { |i| "extra #{i}" }
 
       ordinary, whole = ordinary_then_super { perform(job(arguments)) }
 
       expect(ordinary[:arguments].size).to eq(10)
-      expect(ordinary[:arguments][0]).to eq("#{"a" * 200}...")
+      expect(ordinary[:arguments][0]).to eq("#{"x" * 200}...")
       expect(ordinary[:arguments][1].size).to eq(20)
       expect(ordinary[:arguments][2]).to eq((1..5).to_a)
-      expect(whole[:arguments]).to eq(["a" * 300, options.merge("password" => "[FILTERED]"), (1..8).to_a] + Array.new(9) { |i| "extra #{i}" })
+      expect(whole[:arguments]).to eq(["x" * 300, options.merge("password" => "[FILTERED]"), (1..8).to_a] + Array.new(9) { |i| "extra #{i}" })
     end
 
     it "a job's arguments that its class keeps out of the logs, each still sent as [FILTERED]" do

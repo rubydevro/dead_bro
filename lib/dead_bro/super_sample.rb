@@ -67,7 +67,13 @@ module DeadBro
     end
 
     def start_job(job)
-      Thread.current[JOB_KEY] = draw? && needed?("#{job.class.name}#perform")
+      start_job_named(job.class.name)
+    end
+
+    # The same, for a job known by its class name: a native Sidekiq job is a
+    # hash, not an object of its class (SidekiqServerMiddleware).
+    def start_job_named(job_class_name)
+      Thread.current[JOB_KEY] = draw? && needed?("#{job_class_name}#perform")
     rescue *DeadBro::CONTAINED_ERRORS
     end
 

@@ -14,17 +14,51 @@ module DeadBro
     # say: the ones request params hide, and a bare "key", as from the start.
     SENSITIVE_ARGUMENT_RE = Regexp.union(DeadBro::Subscriber::SENSITIVE_SEGMENT_RE, /\Akey\z/i)
 
+    # ActiveJob instruments these from inside perform_now when retry_on or
+    # discard_on takes an exception, mapped to the error_handling label the
+    # failed run is reported with.
+    HANDLED_ERROR_EVENTS = {
+      "enqueue_retry.active_job" => "retried",
+      "retry_stopped.active_job" => "retries_exhausted",
+      "discard.active_job" => "discarded"
+    }.freeze
+    HANDLED_ERRORS_KEY = :dead_bro_job_handled_errors
+    # Entries are removed when their job's perform.active_job finishes; this
+    # only bounds the ones a retry_job called outside perform would leave behind.
+    MAX_HANDLED_ERRORS = 100
+
     def self.subscribe!(client: Client.new)
       # Snap GC state before the job runs so stop_request_tracking gets a valid diff
       ActiveSupport::Notifications.subscribe("perform_start.active_job") do |_name, _started, _finished, _unique_id, data|
+        handled_errors.delete(data[:job].job_id) if data[:job]
+
         # A job that can't be sent starts no tracking at all (see start_job_decision).
         next unless start_job_decision(data[:job])
 
         # Picks the jobs sent as super samples.
         DeadBro::SuperSample.start_job(data[:job])
-        DeadBro::GcTracker.start_request_tracking if defined?(DeadBro::GcTracker)
-        DeadBro::ArObjectTracker.start_request_tracking if defined?(DeadBro::ArObjectTracker)
+        start_gc_tracking
       rescue *DeadBro::CONTAINED_ERRORS
+      end
+
+      # A job whose exception retry_on/discard_on handled returns normally:
+      # ActiveJob::Execution#perform_now rescues it and hands it to
+      # rescue_with_handler before Instrumentation's `super` returns, so
+      # perform.active_job finishes with no exception attached. These events fire
+      # inside that rescue, before perform.active_job finishes on this thread, so
+      # the handled exception is noted here and the run reported as failed below.
+      # A custom rescue_from instruments nothing and still reports "completed".
+      HANDLED_ERROR_EVENTS.each do |event, handling|
+        ActiveSupport::Notifications.subscribe(event) do |_name, _started, _finished, _unique_id, data|
+          job = data[:job]
+          error = data[:error]
+          next unless job && error
+
+          errors = handled_errors
+          errors.clear if errors.size >= MAX_HANDLED_ERRORS
+          errors[job.job_id] = {error: error, handling: handling}
+        rescue *DeadBro::CONTAINED_ERRORS
+        end
       end
 
       # Track job execution — success AND failure both land here. ActiveJob wraps
@@ -36,180 +70,249 @@ module DeadBro
       # of this file subscribed to one, so it never fired; the job wasn't dropped,
       # it fired *this* event and built status: "completed" unconditionally,
       # silently reporting every failing job as a success. Branching on
-      # data[:exception_object] here is the only place a job failure can actually
-      # be detected.
-      #
-      # Known gap: this only sees an exception that escapes perform_now uncaught.
-      # ActiveJob::Base#perform_now (Execution) rescues internally and hands off to
-      # rescue_with_handler — which is exactly what retry_on/discard_on/rescue_from
-      # are built on (ActiveJob::Exceptions) — before Instrumentation's `super`
-      # even returns. A handled retry or discard returns normally with no
-      # exception attached, so perform.active_job still reports status:
-      # "completed" for every handled attempt; only a retry_on job's final,
-      # unhandled raise (attempts exhausted, no block given) is visible here.
-      # Covering handled attempts would need separate instrumentation on
-      # enqueue_retry.active_job / retry_stopped.active_job / discard.active_job.
+      # data[:exception_object] here is how an unhandled failure is detected; a
+      # handled one was noted by the HANDLED_ERROR_EVENTS subscribers above.
       ActiveSupport::Notifications.subscribe(JOB_EVENT_NAME) do |name, started, finished, _unique_id, data|
-        # It stays one until this block is left (see ensure), so what is built
-        # for its payload here isn't cut either.
-        super_sample = DeadBro::SuperSample.job?
-
-        # Decided when the job started. false: the gem was disabled or backing
-        # off then, so nothing was started for this job and there is nothing to
-        # build or release. nil: no perform_start was seen for this job (a
-        # backend that doesn't emit it, or an outer job whose inline inner job
-        # took the slot), so it is decided here, as it always was.
-        tracked = finish_job_decision(data[:job])
-        if tracked == false
-          heartbeat_if_not_tracking(client)
-          next
-        end
-
-        begin
-          # Also catches tracking turned off while the job ran: its payload
-          # would only be dropped by Client#post_metric.
-          unless DeadBro.configuration.tracking_enabled?
-            heartbeat_if_not_tracking(client)
-            drain_job_tracking
-            next
-          end
-
-          job_class_name = data[:job].class.name
-          if DeadBro.configuration.excluded_job?(job_class_name)
-            drain_job_tracking
-            next
-          end
-          # If exclusive_jobs is defined and not empty, only track matching jobs
-          unless DeadBro.configuration.exclusive_job?(job_class_name)
-            drain_job_tracking
-            next
-          end
-        rescue
-        end
-
-        exception = data[:exception_object]
-        has_error = !exception.nil?
-
-        # Skip out via sampling before we build any payload — jobs can be chatty
-        # enough that even the "cheap" stop/analyze work matters under load.
-        # Errors always ship regardless of sampling, matching Subscriber's web path,
-        # and so does a super sample.
-        job_type_key = "#{job_class_name}#perform"
-        unless has_error || super_sample || DeadBro.configuration.should_sample?(job_type_key)
-          drain_job_tracking
-          next
-        end
-
-        duration_ms = ((finished - started) * 1000.0).round(2)
-        queue_duration_ms = job_queue_duration_ms(data[:job], started)
-
-        # Ensure tracking was started (fallback if perform_start.active_job didn't fire)
-        # This handles job backends that don't emit perform_start events
-        unless DeadBro::SqlSubscriber.tracking_active?
-          DeadBro.logger.clear
-          Thread.current[DeadBro::TRACKING_START_TIME_KEY] = Time.now
-          DeadBro::SqlSubscriber.start_request_tracking
-          start_job_dependency_tracking
-          DeadBro::DbConnectionSubscriber.start_request_tracking if defined?(DeadBro::DbConnectionSubscriber)
-          DeadBro::WatchTracker.start_request_tracking if defined?(DeadBro::WatchTracker)
-          if DeadBro.configuration.allocation_tracking_enabled && defined?(DeadBro::MemoryTrackingSubscriber)
-            DeadBro::MemoryTrackingSubscriber.start_request_tracking
-          else
-            DeadBro::LightweightMemoryTracker.start_request_tracking if defined?(DeadBro::LightweightMemoryTracker)
-          end
-        end
-
-        # Get SQL queries executed during this job
-        sql_queries = DeadBro::SqlSubscriber.stop_request_tracking
-        transaction_events = DeadBro::SqlSubscriber.last_transaction_events
-        dependency_events = job_dependency_payload
-        db_connection_stats = defined?(DeadBro::DbConnectionSubscriber) ? DeadBro::DbConnectionSubscriber.stop_request_tracking : {}
-        gc_pressure = defined?(DeadBro::GcTracker) ? DeadBro::GcTracker.stop_request_tracking : {}
-        ar_instantiation_count = defined?(DeadBro::ArObjectTracker) ? DeadBro::ArObjectTracker.stop_request_tracking : nil
-        watch_events = defined?(DeadBro::WatchTracker) ? DeadBro::WatchTracker.stop_request_tracking : []
-
-        # Stop memory tracking and get collected memory data
-        if DeadBro.configuration.allocation_tracking_enabled && defined?(DeadBro::MemoryTrackingSubscriber)
-          detailed_memory = DeadBro::MemoryTrackingSubscriber.stop_request_tracking
-          memory_performance = DeadBro::MemoryTrackingSubscriber.analyze_memory_performance(detailed_memory)
-          # Keep memory_events compact and user-friendly (no large raw arrays)
-          memory_events = {
-            memory_before: detailed_memory[:memory_before],
-            memory_after: detailed_memory[:memory_after],
-            duration_seconds: detailed_memory[:duration_seconds],
-            allocations_count: (detailed_memory[:allocations] || []).length,
-            memory_snapshots_count: (detailed_memory[:memory_snapshots] || []).length,
-            large_objects_count: (detailed_memory[:large_objects] || []).length
-          }
-        else
-          lightweight_memory = DeadBro::LightweightMemoryTracker.stop_request_tracking
-          # Separate raw readings from derived performance metrics to avoid duplicating data
-          memory_events = {
-            memory_before: lightweight_memory[:memory_before],
-            memory_after: lightweight_memory[:memory_after]
-          }
-          memory_performance = {
-            memory_growth_mb: lightweight_memory[:memory_growth_mb],
-            gc_count_increase: lightweight_memory[:gc_count_increase],
-            heap_pages_increase: lightweight_memory[:heap_pages_increase],
-            duration_seconds: lightweight_memory[:duration_seconds]
-          }
-        end
-
-        payload = {
-          job_class: data[:job].class.name,
-          job_id: data[:job].job_id,
-          queue_name: data[:job].queue_name,
-          arguments: job_arguments(data[:job]),
-          started_at: started.utc.iso8601(3),
-          duration_ms: duration_ms,
-          queue_duration_ms: queue_duration_ms,
-          db_connection_wait_ms: db_connection_stats[:wait_ms],
-          db_connection_checkouts: db_connection_stats[:checkouts],
-          gc_pressure: gc_pressure,
-          ar_instantiation_count: ar_instantiation_count,
-          status: has_error ? "failed" : "completed",
-          sql_count: DeadBro::Subscriber.sql_count(sql_queries),
-          sql_cached_count: DeadBro::Subscriber.sql_cached_count(sql_queries),
-          sql_queries: sql_queries,
-          transaction_events: transaction_events,
-          rails_env: DeadBro.env,
-          host: DeadBro.safe_hostname,
-          process_kind: DeadBro.process_kind,
-          memory_usage: memory_usage_mb,
-          gc_stats: gc_stats,
-          memory_events: memory_events,
-          memory_performance: memory_performance,
-          watch_events: watch_events,
-          logs: DeadBro.logger.logs
-        }.merge(dependency_events)
-        payload[:super_sample] = true if super_sample
-
-        if has_error
-          payload[:exception_class] = exception.class.name
-          message = DeadBro::SuperSample.cut(exception.message.to_s, 1000)
-          backtrace = Array(exception.backtrace).first(DeadBro::SuperSample.limit(50))
-          payload[:message] = DeadBro::Sanitizer.string(message)
-          payload[:backtrace] = backtrace.map { |line| DeadBro::Sanitizer.string(line) }
-          payload[:fingerprint] = DeadBro::Subscriber.compute_error_fingerprint(exception)
-          payload[:cause_chain] = DeadBro::Subscriber.build_cause_chain(exception)
-          payload[:error] = true
-        end
-
-        # force: true — errors always ship, bypassing sampling by design; for
-        # completions the sampling decision above already accounted for any
-        # per-job-type override, so client#post_metric must not re-roll it globally.
-        client.post_metric(event_name: name, payload: payload, force: true)
+        job = data[:job]
+        handled = handled_errors.delete(job.job_id)
+        report_job(
+          client: client,
+          event_name: name,
+          decision_key: job,
+          job_class_name: job.class.name,
+          job_id: job.job_id,
+          queue_name: job.queue_name,
+          arguments: -> { job_arguments(job) },
+          enqueued_at: job.enqueued_at,
+          started: started,
+          finished: finished,
+          exception: data[:exception_object] || handled&.dig(:error),
+          error_handling: handled&.dig(:handling)
+        )
       rescue *DeadBro::CONTAINED_ERRORS
-        # Anything raised here would fail the host's job (see
-        # DeadBro::CONTAINED_ERRORS) — drop this job's metrics instead. Jobs have
-        # no Rack middleware to reset thread-locals afterwards, so drain here.
+        # Never raise into the job. report_job drains its own failures; this
+        # covers reading the job before report_job is reached.
         drain_job_tracking
-      ensure
         DeadBro::SuperSample.finish_job
       end
     rescue
       # Never raise from instrumentation install
+    end
+
+    def self.handled_errors
+      Thread.current[HANDLED_ERRORS_KEY] ||= {}
+    end
+
+    def self.start_gc_tracking
+      DeadBro::GcTracker.start_request_tracking if defined?(DeadBro::GcTracker)
+      DeadBro::ArObjectTracker.start_request_tracking if defined?(DeadBro::ArObjectTracker)
+    rescue *DeadBro::CONTAINED_ERRORS
+    end
+
+    # Everything the perform_start.active_job listeners arm once a job is
+    # tracked, for job runners that don't emit it (SidekiqServerMiddleware).
+    def self.start_job_tracking(job_class_name)
+      DeadBro::SuperSample.start_job_named(job_class_name)
+      DeadBro::JobSqlTrackingMiddleware.start_tracking
+      start_gc_tracking
+    rescue *DeadBro::CONTAINED_ERRORS
+    end
+
+    # When its shutdown timeout runs out, Sidekiq raises Sidekiq::Shutdown into
+    # every job still running and pushes those jobs back onto the queue: the run
+    # was cut short, not failed, and runs again after the restart. The same test
+    # as Sidekiq's own JobRetry#exception_caused_by_shutdown?, so an exception the
+    # job raised while handling the shutdown counts too.
+    def self.interrupted_by_shutdown?(exception)
+      return false unless exception && defined?(::Sidekiq::Shutdown)
+
+      seen = []
+      until exception.nil? || seen.include?(exception.object_id)
+        return true if exception.is_a?(::Sidekiq::Shutdown)
+
+        seen << exception.object_id
+        exception = exception.cause
+      end
+      false
+    rescue
+      false
+    end
+
+    # Builds and ships one job run's payload: from perform.active_job, or from
+    # SidekiqServerMiddleware for a native Sidekiq job. exception is nil for a
+    # run that completed. decision_key is what start_job_decision was asked
+    # about when the job started. arguments is called only once the run is
+    # going to be sent, so a sampled-out run builds none.
+    #
+    # Known gap: an ActiveJob performed inline (perform_now) inside a native
+    # Sidekiq job re-arms the per-job trackers on its perform_start and stops
+    # them when it finishes, so the outer run is reported without the HTTP,
+    # cache and view data recorded before and during the inner one. The same
+    # happens to any job performed inline inside another.
+    def self.report_job(client:, event_name:, decision_key:, job_class_name:, job_id:, queue_name:, arguments:,
+      enqueued_at:, started:, finished:, exception:, error_handling: nil)
+      # It stays one until this method is left (see ensure), so what is built
+      # for its payload here isn't cut either.
+      super_sample = DeadBro::SuperSample.job?
+
+      # Decided when the job started. false: the gem was disabled or backing
+      # off then, so nothing was started for this job and there is nothing to
+      # build or release. nil: no perform_start was seen for this job (a
+      # backend that doesn't emit it, or an outer job whose inline inner job
+      # took the slot), so it is decided here, as it always was.
+      tracked = finish_job_decision(decision_key)
+      if tracked == false
+        heartbeat_if_not_tracking(client)
+        return
+      end
+
+      begin
+        # Also catches tracking turned off while the job ran: its payload
+        # would only be dropped by Client#post_metric.
+        unless DeadBro.configuration.tracking_enabled?
+          heartbeat_if_not_tracking(client)
+          drain_job_tracking
+          return
+        end
+
+        # Not a run worth reporting, failed or otherwise: it will run again.
+        if interrupted_by_shutdown?(exception)
+          drain_job_tracking
+          return
+        end
+
+        if DeadBro.configuration.excluded_job?(job_class_name)
+          drain_job_tracking
+          return
+        end
+        # If exclusive_jobs is defined and not empty, only track matching jobs
+        unless DeadBro.configuration.exclusive_job?(job_class_name)
+          drain_job_tracking
+          return
+        end
+      rescue
+      end
+
+      has_error = !exception.nil?
+
+      # Skip out via sampling before we build any payload — jobs can be chatty
+      # enough that even the "cheap" stop/analyze work matters under load.
+      # Errors always ship regardless of sampling, matching Subscriber's web path,
+      # and so does a super sample.
+      job_type_key = "#{job_class_name}#perform"
+      unless has_error || super_sample || DeadBro.configuration.should_sample?(job_type_key)
+        drain_job_tracking
+        return
+      end
+
+      duration_ms = ((finished - started) * 1000.0).round(2)
+      queue_duration_ms = job_queue_duration_ms(enqueued_at, started)
+
+      # Ensure tracking was started (fallback if perform_start.active_job didn't fire)
+      # This handles job backends that don't emit perform_start events
+      unless DeadBro::SqlSubscriber.tracking_active?
+        DeadBro.logger.clear
+        Thread.current[DeadBro::TRACKING_START_TIME_KEY] = Time.now
+        DeadBro::SqlSubscriber.start_request_tracking
+        start_job_dependency_tracking
+        DeadBro::DbConnectionSubscriber.start_request_tracking if defined?(DeadBro::DbConnectionSubscriber)
+        DeadBro::WatchTracker.start_request_tracking if defined?(DeadBro::WatchTracker)
+        if DeadBro.configuration.allocation_tracking_enabled && defined?(DeadBro::MemoryTrackingSubscriber)
+          DeadBro::MemoryTrackingSubscriber.start_request_tracking
+        else
+          DeadBro::LightweightMemoryTracker.start_request_tracking if defined?(DeadBro::LightweightMemoryTracker)
+        end
+      end
+
+      # Get SQL queries executed during this job
+      sql_queries = DeadBro::SqlSubscriber.stop_request_tracking
+      transaction_events = DeadBro::SqlSubscriber.last_transaction_events
+      dependency_events = job_dependency_payload
+      db_connection_stats = defined?(DeadBro::DbConnectionSubscriber) ? DeadBro::DbConnectionSubscriber.stop_request_tracking : {}
+      gc_pressure = defined?(DeadBro::GcTracker) ? DeadBro::GcTracker.stop_request_tracking : {}
+      ar_instantiation_count = defined?(DeadBro::ArObjectTracker) ? DeadBro::ArObjectTracker.stop_request_tracking : nil
+      watch_events = defined?(DeadBro::WatchTracker) ? DeadBro::WatchTracker.stop_request_tracking : []
+
+      # Stop memory tracking and get collected memory data
+      if DeadBro.configuration.allocation_tracking_enabled && defined?(DeadBro::MemoryTrackingSubscriber)
+        detailed_memory = DeadBro::MemoryTrackingSubscriber.stop_request_tracking
+        memory_performance = DeadBro::MemoryTrackingSubscriber.analyze_memory_performance(detailed_memory)
+        # Keep memory_events compact and user-friendly (no large raw arrays)
+        memory_events = {
+          memory_before: detailed_memory[:memory_before],
+          memory_after: detailed_memory[:memory_after],
+          duration_seconds: detailed_memory[:duration_seconds],
+          allocations_count: (detailed_memory[:allocations] || []).length,
+          memory_snapshots_count: (detailed_memory[:memory_snapshots] || []).length,
+          large_objects_count: (detailed_memory[:large_objects] || []).length
+        }
+      else
+        lightweight_memory = DeadBro::LightweightMemoryTracker.stop_request_tracking
+        # Separate raw readings from derived performance metrics to avoid duplicating data
+        memory_events = {
+          memory_before: lightweight_memory[:memory_before],
+          memory_after: lightweight_memory[:memory_after]
+        }
+        memory_performance = {
+          memory_growth_mb: lightweight_memory[:memory_growth_mb],
+          gc_count_increase: lightweight_memory[:gc_count_increase],
+          heap_pages_increase: lightweight_memory[:heap_pages_increase],
+          duration_seconds: lightweight_memory[:duration_seconds]
+        }
+      end
+
+      payload = {
+        job_class: job_class_name,
+        job_id: job_id,
+        queue_name: queue_name,
+        arguments: arguments.call,
+        started_at: started.utc.iso8601(3),
+        duration_ms: duration_ms,
+        queue_duration_ms: queue_duration_ms,
+        db_connection_wait_ms: db_connection_stats[:wait_ms],
+        db_connection_checkouts: db_connection_stats[:checkouts],
+        gc_pressure: gc_pressure,
+        ar_instantiation_count: ar_instantiation_count,
+        status: has_error ? "failed" : "completed",
+        sql_count: DeadBro::Subscriber.sql_count(sql_queries),
+        sql_cached_count: DeadBro::Subscriber.sql_cached_count(sql_queries),
+        sql_queries: sql_queries,
+        transaction_events: transaction_events,
+        rails_env: DeadBro.env,
+        host: DeadBro.safe_hostname,
+        process_kind: DeadBro.process_kind,
+        memory_usage: memory_usage_mb,
+        gc_stats: gc_stats,
+        memory_events: memory_events,
+        memory_performance: memory_performance,
+        watch_events: watch_events,
+        logs: DeadBro.logger.logs
+      }.merge(dependency_events)
+      payload[:super_sample] = true if super_sample
+
+      if has_error
+        payload[:exception_class] = exception.class.name
+        message = DeadBro::SuperSample.cut(exception.message.to_s, 1000)
+        backtrace = Array(exception.backtrace).first(DeadBro::SuperSample.limit(50))
+        payload[:message] = DeadBro::Sanitizer.string(message)
+        payload[:backtrace] = backtrace.map { |line| DeadBro::Sanitizer.string(line) }
+        payload[:fingerprint] = DeadBro::Subscriber.compute_error_fingerprint(exception)
+        payload[:cause_chain] = DeadBro::Subscriber.build_cause_chain(exception)
+        payload[:error] = true
+        payload[:error_handling] = error_handling if error_handling
+      end
+
+      # force: true — errors always ship, bypassing sampling by design; for
+      # completions the sampling decision above already accounted for any
+      # per-job-type override, so client#post_metric must not re-roll it globally.
+      client.post_metric(event_name: event_name, payload: payload, force: true)
+    rescue *DeadBro::CONTAINED_ERRORS
+      # Anything raised here would fail the host's job (see
+      # DeadBro::CONTAINED_ERRORS) — drop this job's metrics instead. Jobs have
+      # no Rack middleware to reset thread-locals afterwards, so drain here.
+      drain_job_tracking
+    ensure
+      DeadBro::SuperSample.finish_job
     end
 
     # The decision start_job_decision made for the job a thread is running.
@@ -347,11 +450,16 @@ module DeadBro
 
     private
 
-    def self.job_queue_duration_ms(job, perform_started)
-      enqueued_at = job.enqueued_at
+    # enqueued_at is a Time or an ISO 8601 string from ActiveJob, or an epoch from
+    # Sidekiq: float seconds before Sidekiq 8, integer milliseconds since.
+    def self.job_queue_duration_ms(enqueued_at, perform_started)
       return nil if enqueued_at.nil?
 
-      enqueued_time = enqueued_at.is_a?(Time) ? enqueued_at : Time.parse(enqueued_at.to_s)
+      enqueued_time = case enqueued_at
+      when Time then enqueued_at
+      when Numeric then Time.at((enqueued_at > 100_000_000_000) ? enqueued_at / 1000.0 : enqueued_at)
+      else Time.parse(enqueued_at.to_s)
+      end
       diff_ms = ((perform_started - enqueued_time) * 1000.0).round(2)
       diff_ms >= 0 ? diff_ms : nil
     rescue
@@ -372,7 +480,11 @@ module DeadBro
       arguments.first(DeadBro::SuperSample.limit(10)).map do |arg|
         case arg
         when String
-          DeadBro::SuperSample.cut(DeadBro::Sanitizer.string(arg), 200, "...")
+          # A positional argument has no key to filter it by, so it is judged
+          # by what it looks like: an e-mail address, a token, a key, a JWT
+          # or a password hash is sent as "[FILTERED]" (Secrets.value?).
+          string = DeadBro::Sanitizer.string(arg)
+          DeadBro::Secrets.value?(string) ? "[FILTERED]" : DeadBro::SuperSample.cut(string, 200, "...")
         when Hash
           limited = arg.first(DeadBro::SuperSample.limit(20)).to_h
           DeadBro::Subscriber.redact_sensitive(DeadBro::Sanitizer.deep(limited), filter, pattern: SENSITIVE_ARGUMENT_RE)
