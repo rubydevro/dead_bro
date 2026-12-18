@@ -61,6 +61,8 @@ For **Amazon ECS**, add one of these variables in your task definition from Code
 
 Use the DeadBro UI to turn features on or off, set sample rates, define controller/job inclusions and exclusions, tune slow-query EXPLAIN, enable queue and system metrics, and adjust related limits. After you deploy the initializer above, those choices take effect when the gem receives them from the API (typically on the next successful metric or heartbeat response).
 
+Requests that match none of the app's routes (`ActionController::RoutingError`) aren't sent unless "Track requests that match no route" is on in the app's settings (`report_routing_errors`, off by default). DeadBro then stores them as `ActionController::RoutingError` errors.
+
 ### Optional local flags
 
 You can still set `config.enabled` in Ruby if you need to force the integration off in a given environment before any remote settings arrive; otherwise the dashboard can control `enabled` like other remote settings.
@@ -69,11 +71,29 @@ You can still set `config.enabled` in Ruby if you need to force the integration 
 
 To control data volume, DeadBro supports request sampling (track a percentage of requests), excluding specific controllers/jobs from tracking, and whitelisting (tracking *only* specific controllers/jobs). All of this is configured in the DeadBro dashboard — sample rate, `excluded_controllers`/`excluded_jobs`, and `exclusive_controllers`/`exclusive_jobs` patterns (wildcards like `Admin::*` and `Admin::*#*` supported). Exclusion always takes precedence over whitelisting when a pattern matches both.
 
+**Super samples.** In the Performance table of the DeadBro dashboard you can ask for a number of super samples of a request type (a controller action or a job class). While that type still needs any, about 1 in 100 of its requests is sent as a super sample, with a hundred times the usual room: every count and length DeadBro caps (SQL queries, spans, logs, params, backtraces and the rest, `max_sql_queries_to_send` and `max_logs_to_send` included) is a hundred times its usual limit, and it is sent whatever the sample rate. One over 4 MB of JSON is sent with the usual limits instead. Sensitive values are filtered as in every sample. DeadBro stores each one and counts down the number still needed. Requires `dead_bro` ≥ 0.2.40.
+
 ## SQL Query Tracking
 
 DeadBro automatically tracks SQL queries executed during each request and job. Each request will include a `sql_queries` array containing:
-- `sql` - The SQL query (always sanitized)
+- `sql` - The SQL statement, cut to 1,000 characters, with its secrets replaced by `?` and everything else as it ran (see below)
 - `name` - Query name (e.g., "User Load", "User Update")
+
+### What is hidden in SQL
+
+A statement carries its values in its text whenever it doesn't use bind parameters: always with MySQL, with PostgreSQL when prepared statements are off (PgBouncer, or Rails' query log tags, which turn them off), and on every database for `where("token = ?", token)`, `insert_all` and hand-written SQL. Ids, names, dates and amounts are sent as they are, so a statement shows which record it touched:
+
+```sql
+UPDATE "users" SET "api_key" = ?, "sign_in_count" = 7 WHERE "users"."id" = 42
+```
+
+A value is replaced by `?` when:
+
+- **Its column is named like a secret.** DeadBro's own names are `password`, `token`, `secret`, `api_key`, `otp`, `salt`, `signature`, `private_key`, `card_number`, `cvv` and the like as a whole part of a column's name (`reset_password_token`, `clientSecret`), and anything with `crypt` in it. Your app's `config.filter_parameters` count too: a symbol or a string names every column it is part of and a pattern the ones it matches, as Rails matches params; a proc isn't used. The value is replaced wherever it stands: compared, set, in an `IN` list, among the values of an `INSERT` (matched to the column list by position), looked up as a JSON key (`settings->>'api_key'`) or passed to `crypt()`.
+- **It looks like a secret**, whatever its column is called: 32 or more hexadecimal digits, 32 or more mixed-case letters and digits in one run, a JWT, a password hash (`$2a$...`), a PEM block, a URL with credentials, or a JSON document or query string that holds a value under a secret's name.
+- **It can't be told what it is**: the strings of an `INSERT` without a column list, and a string the 1,000-character limit cut.
+
+A secret stored in a column whose name doesn't say so (`value`, `data`), and that doesn't look like one, is sent. Add the column's name to `config.filter_parameters` to hide it; request params of that name are then hidden as well.
 - `duration_ms` - Query execution time in milliseconds
 - `cached` - Whether the query was cached
 - `connection_id` - Database connection ID
@@ -89,7 +109,7 @@ DeadBro can automatically capture the query plan (`EXPLAIN`) of slow SELECT quer
 - **Plan-only, never executed**: DeadBro runs plain `EXPLAIN` (never `EXPLAIN ANALYZE`), which asks the database for its plan without executing the statement. Your queries are never re-run and your data is never touched.
 - **SELECT-only allowlist**: only `SELECT` statements (and read-only `WITH ... SELECT` CTEs) are ever explained. INSERT/UPDATE/DELETE, DDL, and multi-statement strings are always skipped.
 - **Local opt-in required**: the feature is off unless you enable it in your own `DeadBro.configure` block. The DeadBro backend can remotely *disable* it (e.g. plan gating), but can never switch it on.
-- **Value scrubbing**: quoted string literals echoed in plan text (e.g. `Filter: email = 'a@b.com'`) are replaced with `?` before the plan leaves your app.
+- **Value scrubbing**: quoted string literals echoed in plan text (e.g. `Filter: email = 'a@b.com'`) are replaced with `?` before the plan leaves your app, and so is a number that a secret's column is compared with (e.g. `Index Cond: (otp_code = 482913)`). Other numbers, ids included, are kept.
 - **Bounded overhead**: plans are captured on background threads (max 3 concurrent per request); at request end DeadBro waits at most 0.5s for stragglers, then drops them.
 
 ### Configuration
@@ -106,6 +126,16 @@ DeadBro can automatically capture the query plan (`EXPLAIN`) of slow SELECT quer
 
 When a slow query is detected, the `explain_plan` field in the SQL query data contains the database's `EXPLAIN` (or `EXPLAIN QUERY PLAN` on SQLite) output — the planner's chosen strategy, estimated costs and row counts — useful for spotting missing indexes or unexpected sequential scans. Because the statement is never executed, plans show estimates rather than actual runtimes.
 
+## Outgoing HTTP Tracking
+
+DeadBro records the requests your app sends through Net::HTTP, Faraday and Typhoeus. Each request and job includes an `http_outgoing` array containing:
+- `library` - The library the request went through: `net_http`, `faraday` or `typhoeus` (`typesense` for a request to a Typesense host)
+- `method`, `host`, `path`, `status` - The request and the response's status
+- `url` - The URL without its credentials (`user:password@`) and its fragment, and with `[FILTERED]` for the secrets of its query string: `https://api.example.com/v2/events.json?size=200&page=2&apikey=[FILTERED]`. A value is hidden when its name says it is a secret (`apikey`, `key`, `access_token`, `client_secret`, `signature`, `sig`, `password` and the like, and the names in your app's `config.filter_parameters`), or when it looks like a key whatever it is called (32 or more hexadecimal digits or mixed-case letters and digits, a JWT). The other values are kept. A secret that is part of the path itself (as in some webhook URLs) is not hidden.
+- `duration_ms` - How long the request took
+
+Request and response headers and bodies are never recorded.
+
 ## View Rendering Tracking
 
 DeadBro automatically tracks view rendering performance for each request. This includes:
@@ -115,6 +145,20 @@ DeadBro automatically tracks view rendering performance for each request. This i
 - **Cache analysis**: Cache hit rates for partials and collections
 - **Slow view detection**: Identification of the slowest rendering views
 - **Frequency analysis**: Most frequently rendered views
+
+## Request Trace (span tree)
+
+Each web request carries its span tree as `spans`, which DeadBro shows as a nested Request Trace with each span's total and self time:
+
+- **Spans**: every middleware of the Rails middleware stack and the router it ends in, the controller action, view renders (layouts, templates, partials, collections), `DeadBro.watch` blocks, the block a `Rails.cache.fetch` miss runs, and SQL queries. Each has an `id`, the `parent_id` of the span it ran inside (`nil` at the top) and a `kind` (`middleware`, `endpoint`, `action`, `view`, `watch`, `cache`, `sql`).
+- **Repeated calls**: calls with the same name under the same parent share one span with a `count`. A partial rendered 50 times from one template is one span; the query it runs each time is one span under it. `Rails.cache.fetch` blocks whose keys differ only in their digits share one span, named by the key with each run of digits as `?`.
+- **Times**: `total_ms` is the calls' summed duration, nested spans included; `start_ms` and `end_ms` are the first call's start and the last call's end, as offsets from the request's tracking start like every `start_offset_ms` (middleware that runs before DeadBro's own has negative offsets).
+- **Other events**: cache, Redis, HTTP, Elasticsearch and transaction events stay in their own lists and carry the `parent_id` of the span they ran in. The cache event of a `Rails.cache.fetch` block and `DeadBro.watch` events carry the `span_id` of their span, and SQL spans refer to their `sql_queries` entry by `ref`.
+- **Limits**: up to 500 spans per request; `spans_dropped` counts the ones left out, whose time stays in their parent's self time.
+
+Middleware is timed by a probe Rails places around each middleware when it builds the middleware stack. The middleware stack returns after the controller action has finished, so a request's payload is sent once the outermost middleware has returned. An action that uses `ActionController::Live` runs on a thread of its own, and its spans are recorded there, without the middleware chain. Background jobs don't send `spans`.
+
+The dashboard's **Middleware spans** setting (`middleware_spans_enabled`, on by default) turns their recording off and on without a restart. While it's off, the probes stay in place but record nothing: the trace starts at the controller action, and a request's payload is sent when the action finishes. To leave the middleware stack as Rails builds it, without the probes, set `config.middleware_spans_enabled = false` in `config/initializers/dead_bro.rb` (default `true`). It's read when Rails builds the middleware stack, after the app's initializers have run, so a change takes effect when the app restarts; while it's `false`, the dashboard setting can't turn the spans on.
 
 ## Memory Tracking & Leak Detection
 
@@ -142,7 +186,7 @@ DeadBro automatically tracks ActiveJob background jobs when ActiveJob is availab
 - `job_class` - The job class name (e.g., "UserMailer::WelcomeEmail")
 - `job_id` - Unique job identifier
 - `queue_name` - The queue the job was processed from
-- `arguments` - Sanitized job arguments (sensitive data filtered)
+- `arguments` - The job's arguments (up to 10). In hash arguments, at any depth, the value of a key named in the app's `config.filter_parameters` or in DeadBro's own list (`password`, `token`, `secret`, `api_key`, ...) is sent as `"[FILTERED]"`. A job class with `self.log_arguments = false` sends each argument as `"[FILTERED]"`.
 - `duration_ms` - Job execution time in milliseconds
 - `status` - "completed" or "failed"
 - `sql_queries` - Array of SQL queries executed during the job
@@ -161,6 +205,7 @@ DeadBro includes a lightweight **control plane metrics** job that runs periodica
 
 Everything is **best effort** and designed to be **safe and low overhead**:
 
+- Nothing is collected without an API key or while the monitor is off in the app's settings, so development, test and rake processes don't query the job backend or the database for it.
 - Collection never raises; failures are reported as `{error_class, error_message}` under the respective section key.
 - No sensitive data is sent (no job arguments, env vars, CLI args, or full SQL text in these control-plane metrics).
 - CPU and network *rates* require two samples; on the first run you may see `nil` for `cpu_pct` or network `*_bytes_per_s` fields until a second sample is available.

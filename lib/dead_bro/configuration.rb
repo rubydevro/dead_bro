@@ -19,11 +19,19 @@ module DeadBro
     alias_method :explain_analyze_enabled, :explain_enabled
     alias_method :explain_analyze_enabled=, :explain_enabled=
 
+    # Middleware spans. false in the app's initializer leaves the middleware
+    # stack as Rails builds it, without a MiddlewareProbe around each
+    # middleware and the router, so the span tree starts at the controller
+    # action; it's read when Rails builds the stack, after the initializers.
+    # With the probes in place, the dashboard's setting of the same name turns
+    # their recording on and off (see #middleware_spans_active?).
+    attr_accessor :middleware_spans_enabled
+
     # Remote-managed settings (overwritten by backend JSON `settings` on successful API responses)
     attr_accessor :memory_tracking_enabled, :allocation_tracking_enabled, :allocation_sample_rate,
       :sample_rate, :slow_query_threshold_ms, :watch_enabled,
       :monitor_enabled, :enable_db_stats, :enable_process_stats, :enable_system_stats,
-      :max_sql_queries_to_send, :max_logs_to_send
+      :max_sql_queries_to_send, :max_logs_to_send, :report_routing_errors
 
     # Readers for exclusion lists. Writers are defined below so we can compile
     # and cache the regex form once, instead of rebuilding it per request.
@@ -32,6 +40,11 @@ module DeadBro
     # Per-request-type sample rate overrides, keyed by exact "Controller#action"
     # (or "JobClass#perform") strings — same identity ApmRequestType uses server-side.
     attr_reader :sample_rates_by_type
+
+    # How many super samples each request type still needs, keyed like
+    # sample_rates_by_type (see DeadBro::SuperSample). Every settings response
+    # replaces it with the numbers the backend still needs.
+    attr_reader :super_samples_by_type
 
     # Tracks when we last received settings from the backend (in-memory only)
     attr_accessor :settings_received_at
@@ -73,7 +86,8 @@ module DeadBro
       explain_enabled slow_query_threshold_ms max_sql_queries_to_send max_logs_to_send
       watch_enabled excluded_controllers excluded_jobs exclusive_controllers exclusive_jobs
       monitor_enabled enable_db_stats enable_process_stats enable_system_stats
-      sample_rates_by_type
+      sample_rates_by_type report_routing_errors middleware_spans_enabled
+      super_samples_by_type
     ].freeze
 
     def initialize
@@ -89,6 +103,10 @@ module DeadBro
       @explicit_deploy_revision = nil
       @disk_paths = ["/"]
       @interfaces_ignore = %w[lo lo0 docker0]
+      @middleware_spans_enabled = true
+      # The dashboard's switch for recording middleware spans; on until a
+      # settings response says otherwise (older backends never send it).
+      @remote_middleware_spans_enabled = true
 
       # Remote-managed defaults (used until backend sends real values)
       @sample_rate = 100
@@ -112,10 +130,15 @@ module DeadBro
       self.exclusive_controllers = []
       self.exclusive_jobs = []
       self.sample_rates_by_type = {}
+      self.super_samples_by_type = {}
       @monitor_enabled = false
       @enable_db_stats = false
       @enable_process_stats = false
       @enable_system_stats = false
+      # A request that matches no route raises ActionController::RoutingError in
+      # the middleware stack, not in a controller. ErrorMiddleware sends those
+      # only when this is on.
+      @report_routing_errors = false
 
       @settings_received_at = nil
       @skip_until = nil
@@ -164,6 +187,14 @@ module DeadBro
       end
     end
 
+    def super_samples_by_type=(value)
+      return @super_samples_by_type = {} unless value.is_a?(Hash)
+
+      @super_samples_by_type = value.each_with_object({}) do |(k, v), memo|
+        memo[k.to_s] = v.to_i
+      end
+    end
+
     # Apply a settings hash received from the backend response.
     # Only known keys are applied; unknown keys are silently ignored.
     # Serialized so concurrent HTTP threads do not interleave writes with request-thread reads.
@@ -189,12 +220,17 @@ module DeadBro
             # must never be able to switch it on — only off. The local opt-in
             # (explain_enabled) stays untouched; see #explain_active?
             @remote_explain_enabled = !!value
+          when "middleware_spans_enabled"
+            # The probes are already in place (or not) by now; this only turns
+            # their recording on and off. The local value stays as it was.
+            @remote_middleware_spans_enabled = !!value
           when "enabled", "memory_tracking_enabled", "allocation_tracking_enabled", "watch_enabled",
-               "monitor_enabled", "enable_db_stats", "enable_process_stats", "enable_system_stats"
+               "monitor_enabled", "enable_db_stats", "enable_process_stats", "enable_system_stats",
+               "report_routing_errors"
             send(:"#{k}=", !!value)
           when "excluded_controllers", "excluded_jobs", "exclusive_controllers", "exclusive_jobs"
             send(:"#{k}=", Array(value).map(&:to_s))
-          when "sample_rates_by_type"
+          when "sample_rates_by_type", "super_samples_by_type"
             send(:"#{k}=", value)
           end
         end
@@ -205,6 +241,13 @@ module DeadBro
     # locally off means off no matter what the backend sends.
     def explain_active?
       !!(@explain_enabled && @remote_explain_enabled)
+    end
+
+    # Middleware spans are recorded when the app hasn't turned them off in its
+    # initializer (which also leaves the stack without probes) and the
+    # dashboard hasn't either.
+    def middleware_spans_active?
+      !!(@middleware_spans_enabled && @remote_middleware_spans_enabled)
     end
 
     alias_method :explain_analyze_active?, :explain_active?
@@ -219,6 +262,16 @@ module DeadBro
       return false unless t
 
       Time.now.utc < t
+    end
+
+    # Whether a request or job could be sent at all. Client#post_metric drops
+    # every metric, forced ones (errors, super samples) included, while the gem
+    # is disabled (as when tracking is turned off for the app in the dashboard)
+    # or backing off (skip_until). The middleware and the job start hook ask
+    # this before they start any tracking, so a request or job that can't be
+    # sent records no SQL, memory or GC data and builds no payload.
+    def tracking_enabled?
+      !!enabled && !skip_tracking?
     end
 
     def watch_enabled?
@@ -245,7 +298,19 @@ module DeadBro
       DeadBro.process_deploy_id
     end
 
+    # Controllers DeadBro never tracks, whatever the exclusion list says. The list is
+    # remote-managed and replaced wholesale whenever settings arrive, so a default put
+    # in it would be wiped on the first response; this is checked ahead of it instead.
+    #
+    # BroHub (the bro_hub gem) is an admin dashboard mounted in the app. Its pages are not the
+    # app's own traffic, and its DeadBro section fetches from DeadBro, so tracking it would feed
+    # DeadBro's own reads back in. DeadBroHub is the same section from the older dead_bro_hub gem.
+    BUILT_IN_EXCLUDED_CONTROLLER_PREFIXES = ["BroHub::", "DeadBroHub::"].freeze
+
     def excluded_controller?(controller_name, action_name = nil)
+      name = controller_name.to_s
+      return true if BUILT_IN_EXCLUDED_CONTROLLER_PREFIXES.any? { |prefix| name.start_with?(prefix) }
+
       compiled = @compiled_excluded_controllers
       return false if compiled.nil? || compiled.empty?
 

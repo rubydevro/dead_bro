@@ -21,15 +21,19 @@ module DeadBro
     end
 
     def call(_job_instance, job, queue)
-      # Disabled, Client#post_metric would drop the payload anyway.
-      return yield if job["wrapped"] || !DeadBro.configuration.enabled
+      return yield if job["wrapped"]
 
+      # The same decision as an ActiveJob run's (JobSubscriber.start_job_decision):
+      # while the gem is disabled or backing off, nothing is tracked for the job.
       started = Time.now
-      DeadBro::JobSubscriber.start_job_tracking
+      if DeadBro::JobSubscriber.start_job_decision(job)
+        DeadBro::JobSubscriber.start_job_tracking(job["class"].to_s)
+      end
+
       exception = nil
       begin
         yield
-      rescue Exception => e # recorded, then re-raised untouched
+      rescue Exception => e # standard:disable Lint/RescueException -- recorded, then re-raised untouched
         exception = e
         raise
       ensure
@@ -43,10 +47,11 @@ module DeadBro
       DeadBro::JobSubscriber.report_job(
         client: DeadBro.client,
         event_name: EVENT_NAME,
+        decision_key: job,
         job_class_name: job["class"].to_s,
         job_id: job["jid"],
         queue_name: queue || job["queue"],
-        arguments: job["args"],
+        arguments: -> { DeadBro::JobSubscriber.safe_arguments(job["args"]) },
         enqueued_at: job["enqueued_at"],
         started: started,
         finished: Time.now,
@@ -56,6 +61,7 @@ module DeadBro
       # Never raise into the job, nor mask its own exception. report_job drains
       # its own failures; this covers reading the job before report_job is reached.
       DeadBro::JobSubscriber.drain_job_tracking
+      DeadBro::SuperSample.finish_job
     end
   end
 end

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "securerandom"
 require "spec_helper"
 
 RSpec.describe DeadBro::SidekiqServerMiddleware do
@@ -46,6 +47,48 @@ RSpec.describe DeadBro::SidekiqServerMiddleware do
       arguments: ["1", "two"], status: "completed"
     )
     expect(payload[:queue_duration_ms]).to be_within(500).of(2500)
+  end
+
+  describe "its SQL counts" do
+    before { DeadBro::SqlSubscriber.subscribe! }
+    after { ActiveSupport::Notifications.unsubscribe(DeadBro::SqlSubscriber::SQL_EVENT_NAME) }
+
+    def publish_sql(sql, cached: false)
+      start = Time.now
+      ActiveSupport::Notifications.publish("sql.active_record", start, start + 0.0001, SecureRandom.uuid,
+        {sql: sql, name: "Report Load", cached: cached, connection_id: 1})
+    end
+
+    it "sends how many queries the run made, and how many the query cache answered" do
+      middleware.call(Object.new, native_job, "critical") do
+        3.times { publish_sql(%(SELECT "reports".* FROM "reports" WHERE "reports"."id" = $1)) }
+        2.times { publish_sql(%(SELECT "reports".* FROM "reports" WHERE "reports"."id" = $1), cached: true) }
+      end
+
+      expect(payload).to include(sql_count: 5, sql_cached_count: 2)
+    end
+  end
+
+  it "hides a positional argument that holds an e-mail address or looks like a key" do
+    token = "sk_live_" + "Ab3" * 12
+    middleware.call(Object.new, native_job("args" => [42, "ana@example.com", token, "monthly"]), "critical") { :done }
+
+    expect(payload[:arguments]).to eq(["42", "[FILTERED]", "[FILTERED]", "monthly"])
+  end
+
+  it "tracks nothing and sends nothing while the gem is disabled, and the job still runs" do
+    DeadBro.configuration.enabled = false
+    allow(stub_client).to receive(:post_heartbeat)
+    tracking = nil
+
+    result = middleware.call(Object.new, native_job, "critical") do
+      tracking = DeadBro::SqlSubscriber.tracking_active?
+      :done
+    end
+
+    expect(result).to eq(:done)
+    expect(tracking).to be false
+    expect(captured_payloads).to be_empty
   end
 
   it "arms SQL and dependency tracking for the run, which perform_start.active_job would have" do

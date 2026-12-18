@@ -35,7 +35,7 @@ module DeadBro
     def self.should_continue_tracking?
       events = Thread.current[THREAD_LOCAL_KEY]
       return false unless events
-      return false if events.length >= MAX_TRACKED_EVENTS
+      return false if events.length >= DeadBro::SuperSample.limit(MAX_TRACKED_EVENTS)
 
       start_time = Thread.current[DeadBro::TRACKING_START_TIME_KEY]
       if start_time
@@ -98,11 +98,12 @@ module DeadBro
 
     def self.sanitize_path(path)
       return "" if path.nil?
-      path.to_s
+      # Without the secrets of its query string, like every outgoing URL.
+      DeadBro::Subscriber.outgoing_url(path)
         .gsub(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i, "/{id}")
         .gsub(/\/\d+(?=\/|\z)/, "/{id}")
     rescue
-      path.to_s
+      "" # Never the query string as it was sent.
     end
 
     class << self
@@ -130,7 +131,7 @@ module DeadBro
       end
 
       def build_event(method, path, status, duration_ms, start_offset_ms = nil)
-        {
+        event = {
           method: method.to_s.upcase,
           path: sanitize_path(path),
           operation: extract_operation(method, path),
@@ -138,6 +139,9 @@ module DeadBro
           duration_ms: duration_ms,
           start_offset_ms: start_offset_ms
         }
+        parent_id = DeadBro::SpanTracker.current_id
+        event[:parent_id] = parent_id if parent_id
+        event
       end
     end
   end

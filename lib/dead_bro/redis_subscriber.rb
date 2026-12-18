@@ -90,6 +90,8 @@ module DeadBro
                 db: RedisSubscriber.safe_db(@db),
                 error: error ? error.class.name : nil
               }
+              parent_id = DeadBro::SpanTracker.current_id
+              event[:parent_id] = parent_id if parent_id
 
               if Thread.current[RedisSubscriber::THREAD_LOCAL_KEY] && RedisSubscriber.should_continue_tracking?
                 Thread.current[RedisSubscriber::THREAD_LOCAL_KEY] << event
@@ -122,6 +124,8 @@ module DeadBro
                 start_offset_ms: start_offset_ms,
                 db: RedisSubscriber.safe_db(@db)
               }
+              parent_id = DeadBro::SpanTracker.current_id
+              event[:parent_id] = parent_id if parent_id
 
               if Thread.current[RedisSubscriber::THREAD_LOCAL_KEY] && RedisSubscriber.should_continue_tracking?
                 Thread.current[RedisSubscriber::THREAD_LOCAL_KEY] << event
@@ -154,6 +158,8 @@ module DeadBro
                 start_offset_ms: start_offset_ms,
                 db: RedisSubscriber.safe_db(@db)
               }
+              parent_id = DeadBro::SpanTracker.current_id
+              event[:parent_id] = parent_id if parent_id
 
               if Thread.current[RedisSubscriber::THREAD_LOCAL_KEY] && RedisSubscriber.should_continue_tracking?
                 Thread.current[RedisSubscriber::THREAD_LOCAL_KEY] << event
@@ -206,7 +212,7 @@ module DeadBro
       return false unless events
 
       # Check count limit
-      return false if events.length >= MAX_TRACKED_EVENTS
+      return false if events.length >= DeadBro::SuperSample.limit(MAX_TRACKED_EVENTS)
 
       # Check time limit
       start_time = Thread.current[DeadBro::TRACKING_START_TIME_KEY]
@@ -220,7 +226,7 @@ module DeadBro
 
     def self.build_event(name, data, duration_ms, start_offset_ms = nil)
       cmd = extract_command(data)
-      {
+      event = {
         event: name.to_s,
         command: cmd[:command],
         key: cmd[:key],
@@ -229,6 +235,9 @@ module DeadBro
         start_offset_ms: start_offset_ms,
         db: safe_db(data[:db])
       }
+      parent_id = DeadBro::SpanTracker.current_id
+      event[:parent_id] = parent_id if parent_id
+      event
     rescue
       nil
     end
@@ -247,7 +256,10 @@ module DeadBro
       end
 
       command_name = parts.first&.upcase
-      key = parts[1]
+      # What follows AUTH is the connection's password (or its user name), not
+      # a key. redis-rb 4 sends it through the client's `call` when it opens a
+      # connection, which can be in the middle of a tracked request.
+      key = (command_name == "AUTH") ? nil : parts[1]
       args_count = parts.length - 1 if parts.any?
 
       {
@@ -261,7 +273,8 @@ module DeadBro
 
     def self.safe_command(cmd)
       return nil if cmd.nil?
-      DeadBro::Sanitizer.string(cmd)[0, 20]
+      cmd = DeadBro::Sanitizer.string(cmd)
+      DeadBro::SuperSample.cut(cmd, 20)
     rescue
       nil
     end
@@ -271,7 +284,7 @@ module DeadBro
     def self.safe_key(key)
       return nil if key.nil?
       s = DeadBro::Sanitizer.string(key)
-      (s.length > 200) ? s[0, 200] + "…" : s
+      DeadBro::SuperSample.cut(s, 200, "…")
     rescue
       nil
     end

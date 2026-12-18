@@ -5,17 +5,21 @@ module DeadBro
     def self.subscribe!
       # Start SQL tracking when a job begins - use the start event, not the complete event
       ActiveSupport::Notifications.subscribe("perform_start.active_job") do |name, started, finished, _unique_id, data|
+        # Nothing is tracked for a job that can't be sent: the gem disabled
+        # (tracking turned off in the dashboard) or backing off.
+        next unless DeadBro::JobSubscriber.start_job_decision(data[:job])
+
         start_tracking
+      rescue *DeadBro::CONTAINED_ERRORS
       end
     rescue
       # Never raise from instrumentation install
     end
 
-    # Arms every per-job tracker. Also called by SidekiqServerMiddleware for
-    # native Sidekiq jobs, which never emit perform_start.active_job.
+    # Arms every per-job tracker, for a job start_job_decision said is tracked.
+    # Also called by SidekiqServerMiddleware for native Sidekiq jobs, which
+    # never emit perform_start.active_job.
     def self.start_tracking
-      return if DeadBro.configuration.skip_tracking?
-
       # Clear logs for this job
       DeadBro.logger.clear
 

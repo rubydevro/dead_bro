@@ -10,6 +10,10 @@ module DeadBro
   class JobSubscriber
     JOB_EVENT_NAME = "perform.active_job"
 
+    # Keys whose values job arguments hide whatever the app's filter_parameters
+    # say: the ones request params hide, and a bare "key", as from the start.
+    SENSITIVE_ARGUMENT_RE = Regexp.union(DeadBro::Subscriber::SENSITIVE_SEGMENT_RE, /\Akey\z/i)
+
     # ActiveJob instruments these from inside perform_now when retry_on or
     # discard_on takes an exception, mapped to the error_handling label the
     # failed run is reported with.
@@ -27,6 +31,12 @@ module DeadBro
       # Snap GC state before the job runs so stop_request_tracking gets a valid diff
       ActiveSupport::Notifications.subscribe("perform_start.active_job") do |_name, _started, _finished, _unique_id, data|
         handled_errors.delete(data[:job].job_id) if data[:job]
+
+        # A job that can't be sent starts no tracking at all (see start_job_decision).
+        next unless start_job_decision(data[:job])
+
+        # Picks the jobs sent as super samples.
+        DeadBro::SuperSample.start_job(data[:job])
         start_gc_tracking
       rescue *DeadBro::CONTAINED_ERRORS
       end
@@ -56,7 +66,10 @@ module DeadBro
       # ActiveJob::Instrumentation#instrument), and AS::Notifications.instrument
       # still runs its "finish" listeners (with :exception / :exception_object set
       # in the payload) when the block raises, then re-raises. There is no separate
-      # "exception.active_job" event anywhere in Rails/ActiveJob. Branching on
+      # "exception.active_job" event anywhere in Rails/ActiveJob — a prior version
+      # of this file subscribed to one, so it never fired; the job wasn't dropped,
+      # it fired *this* event and built status: "completed" unconditionally,
+      # silently reporting every failing job as a success. Branching on
       # data[:exception_object] here is how an unhandled failure is detected; a
       # handled one was noted by the HANDLED_ERROR_EVENTS subscribers above.
       ActiveSupport::Notifications.subscribe(JOB_EVENT_NAME) do |name, started, finished, _unique_id, data|
@@ -65,10 +78,11 @@ module DeadBro
         report_job(
           client: client,
           event_name: name,
+          decision_key: job,
           job_class_name: job.class.name,
           job_id: job.job_id,
           queue_name: job.queue_name,
-          arguments: job.arguments,
+          arguments: -> { job_arguments(job) },
           enqueued_at: job.enqueued_at,
           started: started,
           finished: finished,
@@ -79,6 +93,7 @@ module DeadBro
         # Never raise into the job. report_job drains its own failures; this
         # covers reading the job before report_job is reached.
         drain_job_tracking
+        DeadBro::SuperSample.finish_job
       end
     rescue
       # Never raise from instrumentation install
@@ -94,11 +109,13 @@ module DeadBro
     rescue *DeadBro::CONTAINED_ERRORS
     end
 
-    # Everything perform_start.active_job arms, for job runners that don't emit it
-    # (SidekiqServerMiddleware).
-    def self.start_job_tracking
+    # Everything the perform_start.active_job listeners arm once a job is
+    # tracked, for job runners that don't emit it (SidekiqServerMiddleware).
+    def self.start_job_tracking(job_class_name)
+      DeadBro::SuperSample.start_job_named(job_class_name)
       DeadBro::JobSqlTrackingMiddleware.start_tracking
       start_gc_tracking
+    rescue *DeadBro::CONTAINED_ERRORS
     end
 
     # When its shutdown timeout runs out, Sidekiq raises Sidekiq::Shutdown into
@@ -121,13 +138,39 @@ module DeadBro
       false
     end
 
-    # Builds and ships one job run's payload — from perform.active_job, or from
+    # Builds and ships one job run's payload: from perform.active_job, or from
     # SidekiqServerMiddleware for a native Sidekiq job. exception is nil for a
-    # run that completed.
-    def self.report_job(client:, event_name:, job_class_name:, job_id:, queue_name:, arguments:,
+    # run that completed. decision_key is what start_job_decision was asked
+    # about when the job started. arguments is called only once the run is
+    # going to be sent, so a sampled-out run builds none.
+    #
+    # Known gap: an ActiveJob performed inline (perform_now) inside a native
+    # Sidekiq job re-arms the per-job trackers on its perform_start and stops
+    # them when it finishes, so the outer run is reported without the HTTP,
+    # cache and view data recorded before and during the inner one. The same
+    # happens to any job performed inline inside another.
+    def self.report_job(client:, event_name:, decision_key:, job_class_name:, job_id:, queue_name:, arguments:,
       enqueued_at:, started:, finished:, exception:, error_handling: nil)
+      # It stays one until this method is left (see ensure), so what is built
+      # for its payload here isn't cut either.
+      super_sample = DeadBro::SuperSample.job?
+
+      # Decided when the job started. false: the gem was disabled or backing
+      # off then, so nothing was started for this job and there is nothing to
+      # build or release. nil: no perform_start was seen for this job (a
+      # backend that doesn't emit it, or an outer job whose inline inner job
+      # took the slot), so it is decided here, as it always was.
+      tracked = finish_job_decision(decision_key)
+      if tracked == false
+        heartbeat_if_not_tracking(client)
+        return
+      end
+
       begin
-        if DeadBro.configuration.skip_tracking?
+        # Also catches tracking turned off while the job ran: its payload
+        # would only be dropped by Client#post_metric.
+        unless DeadBro.configuration.tracking_enabled?
+          heartbeat_if_not_tracking(client)
           drain_job_tracking
           return
         end
@@ -154,9 +197,10 @@ module DeadBro
 
       # Skip out via sampling before we build any payload — jobs can be chatty
       # enough that even the "cheap" stop/analyze work matters under load.
-      # Errors always ship regardless of sampling, matching Subscriber's web path.
+      # Errors always ship regardless of sampling, matching Subscriber's web path,
+      # and so does a super sample.
       job_type_key = "#{job_class_name}#perform"
-      unless has_error || DeadBro.configuration.should_sample?(job_type_key)
+      unless has_error || super_sample || DeadBro.configuration.should_sample?(job_type_key)
         drain_job_tracking
         return
       end
@@ -221,7 +265,7 @@ module DeadBro
         job_class: job_class_name,
         job_id: job_id,
         queue_name: queue_name,
-        arguments: safe_arguments(arguments),
+        arguments: arguments.call,
         started_at: started.utc.iso8601(3),
         duration_ms: duration_ms,
         queue_duration_ms: queue_duration_ms,
@@ -230,6 +274,8 @@ module DeadBro
         gc_pressure: gc_pressure,
         ar_instantiation_count: ar_instantiation_count,
         status: has_error ? "failed" : "completed",
+        sql_count: DeadBro::Subscriber.sql_count(sql_queries),
+        sql_cached_count: DeadBro::Subscriber.sql_cached_count(sql_queries),
         sql_queries: sql_queries,
         transaction_events: transaction_events,
         rails_env: DeadBro.env,
@@ -242,11 +288,14 @@ module DeadBro
         watch_events: watch_events,
         logs: DeadBro.logger.logs
       }.merge(dependency_events)
+      payload[:super_sample] = true if super_sample
 
       if has_error
         payload[:exception_class] = exception.class.name
-        payload[:message] = DeadBro::Sanitizer.string(exception.message.to_s[0, 1000])
-        payload[:backtrace] = Array(exception.backtrace).first(50).map { |line| DeadBro::Sanitizer.string(line) }
+        message = DeadBro::SuperSample.cut(exception.message.to_s, 1000)
+        backtrace = Array(exception.backtrace).first(DeadBro::SuperSample.limit(50))
+        payload[:message] = DeadBro::Sanitizer.string(message)
+        payload[:backtrace] = backtrace.map { |line| DeadBro::Sanitizer.string(line) }
         payload[:fingerprint] = DeadBro::Subscriber.compute_error_fingerprint(exception)
         payload[:cause_chain] = DeadBro::Subscriber.build_cause_chain(exception)
         payload[:error] = true
@@ -262,6 +311,55 @@ module DeadBro
       # DeadBro::CONTAINED_ERRORS) — drop this job's metrics instead. Jobs have
       # no Rack middleware to reset thread-locals afterwards, so drain here.
       drain_job_tracking
+    ensure
+      DeadBro::SuperSample.finish_job
+    end
+
+    # The decision start_job_decision made for the job a thread is running.
+    JOB_DECISION_KEY = :dead_bro_job_decision
+
+    # Whether this job is tracked, decided once when it starts: only while the
+    # gem is enabled and not backing off (Configuration#tracking_enabled?).
+    # Client#post_metric drops everything otherwise, errors and super samples
+    # included, so a job that starts then records no SQL, dependencies,
+    # memory or GC data, and its payload (job arguments and all) is never
+    # built. Both perform_start listeners ask (JobSqlTrackingMiddleware first);
+    # the first one decides and the other gets the same answer.
+    #
+    # Sampling is not part of it: a sampled-out job that raises is still sent,
+    # with the SQL that led up to the error, so its tracking has to run. It is
+    # rolled when the job finishes, before anything is built for its payload.
+    def self.start_job_decision(job)
+      decision = Thread.current[JOB_DECISION_KEY]
+      return decision[1] if decision && decision[0].equal?(job)
+
+      tracked = DeadBro.configuration.tracking_enabled?
+      Thread.current[JOB_DECISION_KEY] = [job, tracked]
+      tracked
+    rescue *DeadBro::CONTAINED_ERRORS
+      false
+    end
+
+    # The decision made when this job started, cleared for the next job: true,
+    # false, or nil when none was made for it.
+    def self.finish_job_decision(job)
+      decision = Thread.current[JOB_DECISION_KEY]
+      return nil unless decision && decision[0].equal?(job)
+
+      Thread.current[JOB_DECISION_KEY] = nil
+      decision[1]
+    rescue *DeadBro::CONTAINED_ERRORS
+      nil
+    end
+
+    # While the gem is disabled remotely or backing off, a heartbeat at most
+    # once a minute lets the backend's next response turn tracking back on, as
+    # the request subscriber does: a process that only runs jobs would otherwise
+    # stay off, or wait out the whole back-off after the limit is lifted.
+    def self.heartbeat_if_not_tracking(client)
+      return if DeadBro.configuration.tracking_enabled?
+      client.post_heartbeat if DeadBro.configuration.heartbeat_due?
+    rescue *DeadBro::CONTAINED_ERRORS
     end
 
     # Release job-side thread-local tracking state when we've decided not to
@@ -335,6 +433,21 @@ module DeadBro
       nil
     end
 
+    # A job class that keeps its arguments out of the app's logs
+    # (log_arguments = false) keeps them out of DeadBro too: each is sent as
+    # "[FILTERED]", so only their number shows.
+    def self.job_arguments(job)
+      arguments = job.arguments
+      job_class = job.class
+      if job_class.respond_to?(:log_arguments?) && !job_class.log_arguments?
+        return arguments.is_a?(Array) ? arguments.first(DeadBro::SuperSample.limit(10)).map { "[FILTERED]" } : []
+      end
+
+      safe_arguments(arguments)
+    rescue
+      []
+    end
+
     private
 
     # enqueued_at is a Time or an ISO 8601 string from ActiveJob, or an epoch from
@@ -356,32 +469,42 @@ module DeadBro
     def self.safe_arguments(arguments)
       return [] unless arguments.is_a?(Array)
 
+      # Hashes, also inside arrays, hide the values of sensitive keys at any
+      # depth: the keys the app's filter_parameters name, as in its own logs,
+      # and SENSITIVE_ARGUMENT_RE.
+      filter = DeadBro.parameter_filter
+
       # Limit and sanitize job arguments. Strings are scrubbed to valid UTF-8 here
       # so one binary argument doesn't send the payload down the client's slow retry path.
-      arguments.first(10).map do |arg|
+      # A super sample's arguments are filtered the same way, with a hundred times the room.
+      arguments.first(DeadBro::SuperSample.limit(10)).map do |arg|
         case arg
         when String
-          str = DeadBro::Sanitizer.string(arg)
-          (str.length > 200) ? str[0, 200] + "..." : str
+          # A positional argument has no key to filter it by, so it is judged
+          # by what it looks like: an e-mail address, a token, a key, a JWT
+          # or a password hash is sent as "[FILTERED]" (Secrets.value?).
+          string = DeadBro::Sanitizer.string(arg)
+          DeadBro::Secrets.value?(string) ? "[FILTERED]" : DeadBro::SuperSample.cut(string, 200, "...")
         when Hash
-          # Filter sensitive keys and limit size
-          filtered = arg.reject { |k, _| %w[password token secret key].include?(k.to_s) }
-          DeadBro::Sanitizer.deep((filtered.keys.size > 20) ? filtered.first(20).to_h : filtered)
+          limited = arg.first(DeadBro::SuperSample.limit(20)).to_h
+          DeadBro::Subscriber.redact_sensitive(DeadBro::Sanitizer.deep(limited), filter, pattern: SENSITIVE_ARGUMENT_RE)
         when Array
-          DeadBro::Sanitizer.deep(arg.first(5))
-        # A bare `when ActiveRecord::Base` raises NameError without ActiveRecord
-        # loaded, and the rescue below would then drop every argument.
-        when ->(a) { defined?(ActiveRecord::Base) && a.is_a?(ActiveRecord::Base) }
-          # Handle ActiveRecord objects safely
-          "#{arg.class.name}##{begin
-            arg.id
-          rescue
-            "unknown"
-          end}"
+          limited = arg.first(DeadBro::SuperSample.limit(5))
+          DeadBro::Subscriber.redact_sensitive(DeadBro::Sanitizer.deep(limited), filter, pattern: SENSITIVE_ARGUMENT_RE)
         else
-          # Convert to string and truncate, but avoid object inspection
-          str = DeadBro::Sanitizer.string(arg)
-          (str.length > 200) ? str[0, 200] + "..." : str
+          # Checked here rather than in a `when`: in an app without
+          # ActiveRecord the constant raised and every argument was lost.
+          if defined?(::ActiveRecord::Base) && arg.is_a?(::ActiveRecord::Base)
+            # Handle ActiveRecord objects safely
+            "#{arg.class.name}##{begin
+              arg.id
+            rescue
+              "unknown"
+            end}"
+          else
+            # Convert to string and truncate, but avoid object inspection
+            DeadBro::SuperSample.cut(DeadBro::Sanitizer.string(arg), 200, "...")
+          end
         end
       end
     rescue
@@ -401,6 +524,7 @@ module DeadBro
           count: stats[:count] || 0,
           heap_allocated_pages: stats[:heap_allocated_pages] || 0,
           heap_sorted_pages: stats[:heap_sorted_pages] || 0,
+          heap_live_slots: stats[:heap_live_slots] || 0,
           total_allocated_objects: stats[:total_allocated_objects] || 0
         }
       else

@@ -74,6 +74,31 @@ RSpec.describe DeadBro::JobSubscriber, "with real ActiveJob jobs" do
     expect(payloads.last).not_to have_key(:error_handling)
   end
 
+  # 0.2.37 added these to perform.active_job's payload; report_job builds it now.
+  it "sends the attempt's SQL counts, query-cache hits apart" do
+    DeadBro::SqlSubscriber.subscribe!
+    publish = lambda do |cached|
+      start = Time.now
+      ActiveSupport::Notifications.publish("sql.active_record", start, start + 0.0001, "sql-#{rand(1_000_000)}",
+        {sql: %(SELECT "invoices".* FROM "invoices" WHERE "invoices"."id" = $1), name: "Invoice Load", cached: cached, connection_id: 1})
+    end
+    job_class = Class.new(ActiveJob::Base) do
+      retry_on InvoiceSyncError, wait: 0, attempts: 3
+      define_method(:perform) do
+        2.times { publish.call(false) }
+        publish.call(true)
+        raise InvoiceSyncError, "attempt #{executions}" if executions <= 1
+      end
+    end
+    stub_const("InvoiceSyncJob", job_class)
+
+    InvoiceSyncJob.perform_now
+
+    expect(payloads.last).to include(error_handling: "retried", sql_count: 3, sql_cached_count: 1)
+  ensure
+    ActiveSupport::Notifications.unsubscribe(DeadBro::SqlSubscriber::SQL_EVENT_NAME)
+  end
+
   it "labels the last attempt retries_exhausted when retry_on lets its exception escape" do
     define_job { retry_on InvoiceSyncError, wait: 0, attempts: 2 }
 
