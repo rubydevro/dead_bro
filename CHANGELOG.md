@@ -1,7 +1,14 @@
-## [Unreleased]
+## [0.3.0] - 2026-12-18
 
 ### Changed
-- **Requests, jobs, errors and heartbeats are sent to `/apm/v2/metrics`.** The body and the answer are the same as v1's. On DeadBro's side, v2 authenticates from a cache and queues the body as sent, without parsing it into params first, so each upload gets its answer sooner. The monitor's stats still go to `/apm/v1/monitor`. DeadBro has to serve v2 (rubydevro/deadbro#204) before this version is released: a server without it answers 404, and the payload is lost.
+- **Requests, jobs, errors and heartbeats are sent to a new endpoint, `/apm/v2/metrics`.** The body the gem sends and the answer it gets back are the same as with `/apm/v1/metrics`, so nothing in the app's configuration changes. What differs is the work DeadBro does before it answers:
+  - It finds the application, its environments and the account's limits in a cache, instead of looking them up in its database on every upload.
+  - It queues the body as it arrived, instead of parsing it into request params, copying it and serializing it again.
+
+  An upload is answered sooner, so the gem's two upload threads get through their queue faster and drop fewer payloads under load. In DeadBro's own tests, an upload with 200 SQL queries was answered about ten times faster, with no database query.
+- Settings changed in the dashboard reach the gem as before, with the next answer after the change. In rare cases, such as a change saved while DeadBro is reloading the application, they can take up to a minute.
+- The monitor's stats still go to `/apm/v1/monitor`. Older gems keep sending to `/apm/v1/metrics`, which is unchanged.
+- With `ruby_dev` or `STAGING_ENDPOINT`, the gem sends to that server's `/apm/v2/metrics`, so that server needs a DeadBro version that has the endpoint.
 
 ## [0.2.44] - 2026-12-16
 
