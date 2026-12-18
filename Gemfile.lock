@@ -1,7 +1,7 @@
 PATH
   remote: .
   specs:
-    dead_bro (0.2.44)
+    dead_bro (0.3.0)
 
 GEM
   remote: https://rubygems.org/
