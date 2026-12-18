@@ -1,3 +1,8 @@
+## [Unreleased]
+
+### Changed
+- **Requests, jobs, errors and heartbeats are sent to `/apm/v2/metrics`.** The body and the answer are the same as v1's. On DeadBro's side, v2 authenticates from a cache and queues the body as sent, without parsing it into params first, so each upload gets its answer sooner. The monitor's stats still go to `/apm/v1/monitor`. DeadBro has to serve v2 (rubydevro/deadbro#204) before this version is released: a server without it answers 404, and the payload is lost.
+
 ## [0.2.44] - 2026-12-16
 
 ### Fixed
