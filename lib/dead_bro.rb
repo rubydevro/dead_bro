@@ -37,6 +37,7 @@ module DeadBro
   autoload :SuperSample, "dead_bro/super_sample"
   autoload :MiddlewareProbe, "dead_bro/middleware_probe"
   autoload :Sanitizer, "dead_bro/sanitizer"
+  autoload :EventBuffer, "dead_bro/event_buffer"
   autoload :Secrets, "dead_bro/secrets"
   begin
     require "dead_bro/railtie"
@@ -281,7 +282,9 @@ module DeadBro
         end
       }
 
-      payload[:context] = context unless context.empty?
+      # Copied now: the payload is encoded later, on the dispatcher, and the
+      # caller may keep changing what it passed in.
+      payload[:context] = DeadBro::Sanitizer.deep(context) unless context.empty?
 
       client.post_metric(event_name: event_name, payload: payload, force: true)
     rescue StandardError => _e

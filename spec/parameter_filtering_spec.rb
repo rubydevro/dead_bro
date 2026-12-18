@@ -201,6 +201,16 @@ RSpec.describe "Parameter filtering" do
 
     # An app whose filter_parameters is still Rails 6's [:password]: Rails
     # leaves the token in both, DeadBro's own list hides it in both.
+    it "keeps what only the request's own filter hid out of the path" do
+      payload = process_action(
+        path: "/callbacks/sms?badge=4471&status=delivered",
+        params: {"badge" => "[FILTERED]", "status" => "delivered"},
+        request: request_with_filtered_path("/callbacks/sms?badge=[FILTERED]&status=delivered")
+      )
+
+      expect(payload["path"]).to eq("/callbacks/sms?badge=[FILTERED]&status=delivered")
+    end
+
     it "hides in the path what the params hide" do
       payload = process_action(
         path: "/password/reset?token=made-up-token&step=2",

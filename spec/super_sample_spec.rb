@@ -10,7 +10,7 @@ RSpec.describe DeadBro::SuperSample do
   let(:posted) { [] }
   let(:client) do
     instance_double(DeadBro::Client).tap do |double|
-      allow(double).to receive(:post_metric) { |**kwargs| posted << kwargs }
+      allow(double).to receive(:post_metric) { |**kwargs| posted << built(kwargs) }
       allow(double).to receive(:post_heartbeat)
     end
   end
@@ -624,7 +624,7 @@ RSpec.describe DeadBro::SuperSample do
       config.api_key = "key"
       config.max_sql_queries_to_send = 5
       config.max_logs_to_send = 3
-      allow(http_client).to receive(:dispatch_request) { |**kwargs| sent << kwargs }
+      allow(http_client).to receive(:send_request) { |**kwargs| sent << kwargs }
     end
 
     it "is sent with the usual limits, still marked so the backend counts it" do

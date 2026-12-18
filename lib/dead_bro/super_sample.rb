@@ -101,6 +101,20 @@ module DeadBro
       Thread.current[REQUEST_KEY] || Thread.current[JOB_KEY] || false
     end
 
+    # Runs the block, which builds a request's payload on another thread (a
+    # dispatcher worker), with the limits the request had.
+    def building(super_sample)
+      return yield unless super_sample
+
+      previous = Thread.current[REQUEST_KEY]
+      begin
+        Thread.current[REQUEST_KEY] = true
+        yield
+      ensure
+        Thread.current[REQUEST_KEY] = previous
+      end
+    end
+
     # A cap as it applies to what this thread records: LIMIT_FACTOR times
     # `usual` while it runs a super sample, `usual` otherwise.
     def limit(usual)

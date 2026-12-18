@@ -10,6 +10,7 @@ RSpec.describe DeadBro::Subscriber, "memory leak sampling" do
     DeadBro.configuration.memory_tracking_enabled = true
     ActiveSupport::Notifications.unsubscribe(DeadBro::Subscriber::EVENT_NAME)
     Thread.current[DeadBro::SqlSubscriber::THREAD_LOCAL_EXPLAIN_PENDING_KEY] = nil
+    DeadBro::MemoryLeakDetector.clear_history # it takes one sample a minute
     allow(DeadBro::MemoryLeakDetector).to receive(:record_memory_sample)
   end
 
@@ -21,7 +22,7 @@ RSpec.describe DeadBro::Subscriber, "memory leak sampling" do
 
   let(:stub_client) do
     client = instance_double(DeadBro::Client)
-    allow(client).to receive(:post_metric) { |**kwargs| captured_payloads << kwargs }
+    allow(client).to receive(:post_metric) { |**kwargs| captured_payloads << built(kwargs) }
     allow(client).to receive(:post_heartbeat)
     client
   end
