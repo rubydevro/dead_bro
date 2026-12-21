@@ -18,12 +18,14 @@ RSpec.describe DeadBro::RailsLogs do
   let(:output) { StringIO.new }
   let(:rails_logger) { ActiveSupport::BroadcastLogger.new(ActiveSupport::Logger.new(output)) }
   # What Client#post_metric got, with the log lines as they were at that
-  # moment: the real client serializes the payload there.
+  # moment: the real client hands the payload to a worker there.
   let(:posted) { [] }
   let(:client) do
     instance_double(DeadBro::Client).tap do |double|
       allow(double).to receive(:post_metric) do |**kwargs|
         payload = kwargs[:payload]
+        # A request's payload is built on a dispatcher worker (RequestCapture#to_payload).
+        payload = payload.to_payload if payload.respond_to?(:to_payload)
         posted << payload.merge(logs: payload[:logs].map(&:dup))
       end
       allow(double).to receive(:post_heartbeat)

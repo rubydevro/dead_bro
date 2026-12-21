@@ -27,6 +27,13 @@ module DeadBro
     # their recording on and off (see #middleware_spans_active?).
     attr_accessor :middleware_spans_enabled
 
+    # ViewComponent renders. On by default: if the app uses ViewComponent and
+    # hasn't turned on its instrumentation, DeadBro turns it on at boot so
+    # components show up in view timing and the span tree. false leaves
+    # ViewComponent as it is (components are still timed if the app sets
+    # config.view_component.instrumentation_enabled itself). Local-only.
+    attr_accessor :view_components_enabled
+
     # Remote-managed settings (overwritten by backend JSON `settings` on successful API responses)
     attr_accessor :memory_tracking_enabled, :allocation_tracking_enabled, :allocation_sample_rate,
       :sample_rate, :slow_query_threshold_ms, :watch_enabled,
@@ -105,6 +112,7 @@ module DeadBro
       @disk_paths = ["/"]
       @interfaces_ignore = %w[lo lo0 docker0]
       @middleware_spans_enabled = true
+      @view_components_enabled = true
       # The dashboard's switch for recording middleware spans; on until a
       # settings response says otherwise (older backends never send it).
       @remote_middleware_spans_enabled = true

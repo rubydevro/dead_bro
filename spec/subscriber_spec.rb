@@ -136,7 +136,8 @@ RSpec.describe DeadBro::Subscriber do
     let(:posted) { [] }
     let(:client) do
       instance_double(DeadBro::Client).tap do |double|
-        allow(double).to receive(:post_metric) { |**kwargs| posted << kwargs[:payload] }
+        # Built as the dispatcher worker builds it (RequestCapture#to_payload).
+        allow(double).to receive(:post_metric) { |**kwargs| posted << kwargs[:payload].to_payload }
         allow(double).to receive(:post_heartbeat)
       end
     end
@@ -181,6 +182,8 @@ RSpec.describe DeadBro::Subscriber do
     end
 
     it "goes into the memory sample kept for leak detection" do
+      DeadBro.configuration.memory_tracking_enabled = true
+      allow(DeadBro::MemoryLeakDetector).to receive(:sample_due?).and_return(true)
       expect(DeadBro::MemoryLeakDetector).to receive(:record_memory_sample)
         .with(hash_including(request_id: "5c1f0b6e-2a57-4b8f-9d3e-7a41c0e8f216"))
 
@@ -230,6 +233,27 @@ RSpec.describe DeadBro::Subscriber do
         "password" => "[FILTERED]",
         "page" => "2"
       )
+    end
+  end
+
+  describe ".extract_user_id" do
+    let(:request_with) { ->(env) { Struct.new(:env).new(env) } }
+
+    it "reads the signed-in user from Warden in the request's env" do
+      warden = double("Warden::Proxy", user: double("User", id: 42))
+
+      expect(described_class.extract_user_id({request: request_with.call({"warden" => warden})})).to eq(42)
+    end
+
+    it "returns nil without raising when there is no Warden or nobody is signed in" do
+      raised = []
+      trace = TracePoint.new(:raise) { |tp| raised << tp.raised_exception }
+
+      trace.enable do
+        expect(described_class.extract_user_id({request: request_with.call({})})).to be_nil
+        expect(described_class.extract_user_id({request: request_with.call({"warden" => double(user: nil)})})).to be_nil
+      end
+      expect(raised).to be_empty
     end
   end
 end

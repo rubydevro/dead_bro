@@ -27,6 +27,16 @@ module DeadBro
         @instance = nil
       end
 
+      # The process's counts, read without booting a pool in a process that
+      # never dispatched anything (a console, a rake task, a preloading master).
+      def dropped_count
+        @instance ? @instance.dropped_count : 0
+      end
+
+      def stuck_count
+        @instance ? @instance.stuck_count : 0
+      end
+
       # Test hook — when true, `dispatch` runs the block inline on the caller
       # thread instead of handing it to a worker. Keeps specs deterministic
       # without having to stub `Thread.new` or poll for queue drain.
@@ -41,18 +51,22 @@ module DeadBro
       @stuck = 0
       @shutting_down = false
       boot_workers(Process.pid)
+      restart_monitor
       install_at_exit_hook
     end
 
-    # Schedule a block for background execution. Never blocks the caller: if the
+    # Schedule work for background execution: a block, or any object that
+    # responds to #call (lets a caller on the host's request thread hand over a
+    # job without allocating a Proc for it). Never blocks the caller: if the
     # queue is full the job is dropped and `dropped_count` is incremented.
-    def dispatch(&block)
-      return false unless block_given?
+    def dispatch(job = nil, &block)
+      job ||= block
+      return false unless job
       return false if @shutting_down
 
       if self.class.inline
         begin
-          block.call
+          job.call
         rescue
           # Match worker semantics — swallow job errors.
         end
@@ -60,7 +74,7 @@ module DeadBro
       end
 
       ensure_workers_alive!
-      @queue.push(block, true) # non-blocking
+      @queue.push(job, true) # non-blocking
       true
     rescue ThreadError
       @mutex.synchronize { @dropped += 1 }
@@ -102,6 +116,14 @@ module DeadBro
       @workers = Array.new(@worker_count) { start_worker }
     end
 
+    # A pool is booted in a forked process (a preloaded Puma or Unicorn
+    # worker) when it first sends something, and the monitor thread, which
+    # reports what this pool drops, stayed in the parent. Called without
+    # @mutex held: the monitor reads this pool's counts.
+    def restart_monitor
+      DeadBro.monitor&.restart_after_fork
+    end
+
     def start_worker
       t = Thread.new { run }
       begin
@@ -117,12 +139,14 @@ module DeadBro
     def ensure_workers_alive!
       return if pool_healthy?
 
+      forked = false
       @mutex.synchronize do
         return if pool_healthy?
 
         if @pid != Process.pid || @workers.nil?
           # Post-fork (new PID) — bring up a fresh pool.
           boot_workers(Process.pid)
+          forked = true
         else
           @workers = @workers.map do |t|
             if !t.alive?
@@ -141,6 +165,7 @@ module DeadBro
         end
         @shutting_down = false
       end
+      restart_monitor if forked
     end
 
     def pool_healthy?

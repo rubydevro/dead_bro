@@ -14,7 +14,10 @@ RSpec.describe DeadBro::Monitor do
     DeadBro.configuration.api_key = "test-api-key"
     allow(client).to receive(:post_heartbeat)
     allow(client).to receive(:monitor_stats_wanted?).and_return(true)
+    allow(client).to receive(:dropped_payloads).and_return(no_drops)
   end
+
+  let(:no_drops) { {queue_full: 0, unserializable: 0, stuck_upload: 0} }
 
   # Runs the monitor until its first tick has asked the client whether the
   # stats would be sent (the stub pushes to asked), then stops it: stop waits
@@ -168,6 +171,225 @@ RSpec.describe DeadBro::Monitor do
       expect(monitor).to have_received(:log_error).with(/Error collecting stats/)
 
       monitor.stop
+    end
+  end
+
+  # The gem counts the payloads it drops; the monitor is what tells DeadBro.
+  describe "reporting dropped payloads" do
+    # The counts the client gives at each tick; the last one repeats.
+    def drops_per_tick(client, *counts)
+      allow(client).to receive(:dropped_payloads).and_return(*counts)
+    end
+
+    def tick(monitor)
+      monitor.send(:report_dropped_payloads)
+    end
+
+    # A report as post_heartbeat gets it: its id and the counts.
+    def report(counts)
+      {report_id: a_kind_of(String), **counts}
+    end
+
+    # What post_heartbeat answers at each tick (the last one repeats). Returns
+    # the reports it's given.
+    def answer_reports(client, *answers)
+      reports = []
+      allow(client).to receive(:post_heartbeat) do |dropped_payloads:, **|
+        reports << dropped_payloads
+        (answers.size > 1) ? answers.shift : answers.first
+      end
+      reports
+    end
+
+    it "sends no heartbeat while nothing was dropped" do
+      tick(monitor)
+
+      expect(client).not_to have_received(:post_heartbeat)
+    end
+
+    it "sends the drops of each cause with a heartbeat, from its own thread" do
+      drops_per_tick(client, {queue_full: 37, unserializable: 2, stuck_upload: 1})
+
+      tick(monitor)
+
+      expect(client).to have_received(:post_heartbeat)
+        .with(sync: true, dropped_payloads: report(queue_full: 37, unserializable: 2, stuck_upload: 1))
+    end
+
+    it "leaves out the causes with nothing new" do
+      drops_per_tick(client, no_drops.merge(queue_full: 5))
+
+      tick(monitor)
+
+      expect(client).to have_received(:post_heartbeat).with(sync: true, dropped_payloads: report(queue_full: 5))
+    end
+
+    it "sends only what was dropped since the report DeadBro took" do
+      allow(client).to receive(:post_heartbeat).and_return(true)
+      drops_per_tick(client, no_drops.merge(queue_full: 5), no_drops.merge(queue_full: 12, unserializable: 1))
+
+      tick(monitor)
+      tick(monitor)
+
+      expect(client).to have_received(:post_heartbeat)
+        .with(sync: true, dropped_payloads: report(queue_full: 7, unserializable: 1))
+    end
+
+    it "sends nothing more once everything is reported" do
+      allow(client).to receive(:post_heartbeat).and_return(true)
+      drops_per_tick(client, no_drops.merge(queue_full: 5))
+
+      tick(monitor)
+      tick(monitor)
+
+      expect(client).to have_received(:post_heartbeat).once
+    end
+
+    # post_heartbeat answers nil near the open-file limit, and false when
+    # DeadBro is unreachable, refuses the heartbeat or answers too late. It has
+    # counted the report in the last case, and it counts an id once.
+    it "sends a report DeadBro didn't answer again as it was, and later drops with the next one" do
+      reports = answer_reports(client, false, nil, true)
+      drops_per_tick(client, no_drops.merge(queue_full: 5), no_drops.merge(queue_full: 9))
+
+      4.times { tick(monitor) }
+
+      first, second, third, later = reports
+      expect(first).to match(report(queue_full: 5))
+      expect([second, third]).to all(eq(first))
+      expect(later).to match(report(queue_full: 4))
+      expect(later[:report_id]).not_to eq(first[:report_id])
+    end
+
+    it "reports on every tick, whether or not the monitor's stats are on" do
+      asked = Queue.new
+      answer_monitor_stats_wanted(client, false, asked)
+      drops_per_tick(client, no_drops.merge(queue_full: 3))
+
+      run_first_tick(monitor, asked)
+
+      expect(client).to have_received(:post_heartbeat).with(sync: true, dropped_payloads: report(queue_full: 3))
+    end
+
+    it "keeps the thread running when reporting fails" do
+      asked = Queue.new
+      answer_monitor_stats_wanted(client, false, asked)
+      allow(client).to receive(:dropped_payloads).and_raise(StandardError.new("Test error"))
+      allow(monitor).to receive(:log_error)
+
+      run_first_tick(monitor, asked)
+
+      expect(monitor).to have_received(:log_error).with(/Error reporting dropped payloads/)
+    end
+  end
+
+  # Threads don't survive a fork: a preloaded Puma worker has the parent's
+  # monitor object, marked as running, and no thread.
+  describe "#restart_after_fork" do
+    def leave_thread_in_parent(monitor)
+      monitor.instance_variable_set(:@running, true)
+      monitor.instance_variable_set(:@thread, Thread.new {}.tap(&:join))
+    end
+
+    it "starts the thread again" do
+      leave_thread_in_parent(monitor)
+
+      monitor.restart_after_fork
+
+      expect(monitor.instance_variable_get(:@thread)).to be_alive
+    end
+
+    # The settings came over with the fork, and a process forked for a single
+    # job is gone within the interval.
+    it "sends nothing before its first tick, an interval later" do
+      asked = Queue.new
+      answer_monitor_stats_wanted(client, true, asked)
+      leave_thread_in_parent(monitor)
+
+      monitor.restart_after_fork
+      sleep(0.1)
+      monitor.stop
+
+      expect(asked).to be_empty
+      expect(client).not_to have_received(:post_heartbeat)
+    end
+
+    it "ticks once the interval has passed" do
+      stub_const("DeadBro::Monitor::SLEEP_INTERVAL_SECONDS", 0.05)
+      asked = Queue.new
+      answer_monitor_stats_wanted(client, false, asked)
+      leave_thread_in_parent(monitor)
+
+      monitor.restart_after_fork
+
+      expect(Timeout.timeout(2) { asked.pop }).to be(true)
+    end
+
+    # Tracking can be turned on again in the app's settings, and nothing else
+    # starts the thread in a forked process.
+    it "starts the thread while tracking is off" do
+      DeadBro.configuration.enabled = false
+      leave_thread_in_parent(monitor)
+
+      monitor.restart_after_fork
+
+      expect(monitor.instance_variable_get(:@thread)).to be_alive
+    end
+
+    it "leaves what the parent had dropped for the parent to report" do
+      allow(client).to receive(:dropped_payloads).and_return(no_drops.merge(queue_full: 40))
+      leave_thread_in_parent(monitor)
+
+      monitor.restart_after_fork
+      monitor.stop
+      monitor.send(:report_dropped_payloads)
+
+      expect(client).not_to have_received(:post_heartbeat).with(hash_including(:dropped_payloads))
+    end
+
+    it "leaves a report the parent got no answer to for the parent to send again" do
+      allow(client).to receive(:post_heartbeat).and_return(false)
+      allow(client).to receive(:dropped_payloads).and_return(no_drops.merge(queue_full: 40))
+      monitor.send(:report_dropped_payloads)
+      leave_thread_in_parent(monitor)
+
+      monitor.restart_after_fork
+      monitor.stop
+      monitor.send(:report_dropped_payloads)
+
+      expect(client).to have_received(:post_heartbeat).once
+    end
+
+    it "doesn't raise when the thread can't be created" do
+      leave_thread_in_parent(monitor)
+      allow(Thread).to receive(:new).and_raise(ThreadError, "can't create Thread")
+      allow(monitor).to receive(:log_error)
+
+      expect { monitor.restart_after_fork }.not_to raise_error
+      expect(monitor).to have_received(:log_error).with(/Error restarting after a fork/)
+    end
+
+    it "leaves a live thread alone" do
+      thread = monitor.start
+
+      monitor.restart_after_fork
+
+      expect(monitor.instance_variable_get(:@thread)).to equal(thread)
+    end
+
+    it "doesn't start a monitor that was stopped" do
+      monitor.start
+      monitor.stop
+
+      monitor.restart_after_fork
+
+      expect(monitor.instance_variable_get(:@thread)).to be_nil
+    end
+
+    it "doesn't start a monitor that never ran" do
+      monitor.restart_after_fork
+
+      expect(monitor.instance_variable_get(:@thread)).to be_nil
     end
   end
 

@@ -25,7 +25,20 @@ require "net/http"
 # background workers to finish.
 DeadBro::Dispatcher.inline = true
 
+# For doubles of DeadBro::Client. A request hands post_metric what it collected
+# and a dispatcher worker builds the payload from it, so this builds it on
+# another thread too: nothing the request keeps on its own thread may be needed.
+module BuiltPayload
+  def built(metric)
+    payload = metric[:payload]
+    return metric unless payload.respond_to?(:to_payload)
+
+    metric.merge(payload: Thread.new { payload.to_payload }.value)
+  end
+end
+
 RSpec.configure do |config|
+  config.include BuiltPayload
   # Enable flags like --only-failures and --next-failure
   config.example_status_persistence_file_path = ".rspec_status"
 

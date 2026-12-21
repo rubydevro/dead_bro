@@ -1,10 +1,57 @@
-## [0.2.45] - 2026-12-17
+## [0.3.5] - 2026-12-21
 
 ### Added
 - **The lines an app writes through `Rails.logger` can be sent with its requests and jobs.** Until now only the lines written through `DeadBro.logger` were. With "Send Rails log lines" on in the app's settings (`rails_logs_enabled`, off by default), the gem extends `Rails.logger` and records each line logged on the thread of a tracked request or job. It records at the logger's own level. A line is sent unfiltered, as it was passed to `Rails.logger` before the app's log formatter runs, without color codes and a long one cut. It counts toward `max_logs_to_send` like the lines written through `DeadBro.logger`. While the setting is off, `Rails.logger` is not touched. A `Rails.logger` that is neither a Ruby `Logger` nor Rails' `BroadcastLogger` is left alone.
 
 ### Fixed
 - **A request was sent without its `request_id`.** The gem read it from the `process_action.action_controller` payload, which has no such key, so only the errors `ErrorMiddleware` reports carried one. Requests, and the errors their actions raise, are now sent with the id Rails gave the request (`ActionDispatch::RequestId`): the `X-Request-Id` header it came in with, or a generated one.
+
+## [0.3.4] - 2026-12-21
+
+### Added
+- **ViewComponent renders are tracked.** The gem subscribes to `render.view_component` and `!render.view_component`. Each component is recorded in the request's views with type `component` and its class name as the identifier, as a `view` span in the request trace, and in the `view` allocation phase. At boot the gem turns on ViewComponent's instrumentation if the app hasn't. `config.view_components_enabled = false` leaves ViewComponent as it is.
+
+## [0.3.3] - 2026-12-18
+
+### Added
+- **The payloads the gem drops are reported to DeadBro.** A payload is dropped when the upload queue is full, when it can't be serialized, or when its upload is stopped along with the stuck worker running it. The gem counted these and sent the counts nowhere. The monitor thread now sends them once a minute with a heartbeat, as `dropped_payloads` (`queue_full`, `unserializable`, `stuck_upload`): only what the process dropped since its last report, and nothing while there is nothing new. The heartbeat is posted from the monitor thread itself, since the upload queue is full when there are drops to report. A report DeadBro didn't answer is sent again a minute later, unchanged and with the same `report_id`, so one that DeadBro counted but answered too late is counted once; what was dropped since goes with the next report. Reports are sent whether or not the monitor is on in the app's settings. DeadBro shows a warning on the application's Dashboard. `DeadBro.client.dropped_payloads` returns the process's counts.
+
+### Fixed
+- **A forked process had no monitor thread.** Threads don't survive a fork, so in a worker forked from a preloaded app (Puma or Unicorn with `preload_app`) the monitor ran only in the parent. It now starts again in a forked process when that process first sends a payload or drops one it can't serialize, whether or not tracking is on at that moment, so a forked worker reports what it drops and, with the monitor on, its own stats. There it ticks for the first time a minute later and skips the heartbeat that fetches the settings at boot, which came over with the fork.
+- **The monitor thread kept a database connection.** With the monitor on, the stats of Solid Queue, GoodJob and Delayed Job are read from the database, and the thread kept the connection it read them with while it waited for the next minute. An app whose connection pool is as large as its number of threads had one connection too few. The connection now goes back to the pool after each reading.
+- **CPU and network figures were wrong when several processes on a host sent stats.** Both are the change since the previous sample, and that sample was shared by every process on the host (in Redis or in a file in the temp directory), so a process measured only the time since another one's sample. Each process now keeps its previous sample to itself, in memory. The first stats after a boot have no CPU percentage or network rates.
+
+## [0.3.2] - 2026-12-18
+
+### Changed
+- **DeadBro does much less work on the host's request thread, so its per-request time and allocations are significantly lower.** The `process_action.action_controller` listener now only collects: it takes what the request's trackers recorded off their thread-locals and hands it to the dispatcher. Building the payload (sorting the SQL and view aggregates, the view analysis, sanitizing and truncating params, user agent and host), the JSON encoding and setting up the HTTP request all run on the dispatcher worker, as heartbeats and monitor stats now do too. `sent_at` is still the time the metric was reported, not the time the worker sent it.
+- **Leak detection no longer runs on every request.** Each request used to append a sample and run a regression over the stored samples on the request thread. The dispatcher worker now records a sample periodically, and the detection window is wider to match. `DeadBro::MemoryHelpers` and `MemoryLeakDetector.get_memory_analysis` work as before.
+- **GC counters are read with single-key `GC.stat(:key)` calls,** which allocate nothing: one snapshot when the request starts and one when it ends, shared by `gc_pressure`, `gc_stats` and the memory metrics. Before, the full `GC.stat` Hash was built several times per request and for every query.
+- Request setup no longer allocates for what a request doesn't use: the log buffer, `DeadBro.watch` spans (unless `watch_enabled`), per-phase allocation state and the per-request SQL frames are created by their first use, and cache/Redis/Elasticsearch/HTTP event buffers that stayed empty are reused by the next request on the thread.
+- Looking up the signed-in user no longer copies the Rack env, or raises and rescues a `NoMethodError` on every request where nobody is signed in. The user id reported is the same.
+
+## [0.3.1] - 2026-12-18
+
+### Fixed
+- **A job run whose exception `retry_on` or `discard_on` handled is now reported as failed, not completed.** ActiveJob rescues those exceptions inside `perform_now`, so `perform.active_job` finishes without one and every handled attempt used to arrive as a success (the known limitation noted under 0.2.32). The gem now subscribes to `enqueue_retry.active_job`, `retry_stopped.active_job` and `discard.active_job`, which fire inside that rescue, and reports the run with `status: "failed"`, the exception (class, message, backtrace, fingerprint, cause chain) and a new `error_handling` field: `"retried"`, `"retries_exhausted"` or `"discarded"`. Like every failure it ships regardless of sampling. DeadBro shows a `"retried"` attempt and a `"discarded"` run as runs of the job, with what they raised, rather than as errors: neither creates an error, counts toward the monthly error limit or fires an error alert, and only a `"retries_exhausted"` run counts as failed. A custom `rescue_from` handler instruments nothing and still reports `"completed"`.
+- **Jobs that include `Sidekiq::Job` directly are now tracked.** They never go through ActiveJob, so no run of theirs, successful or failed, was reported. A Sidekiq server middleware (installed automatically in the Sidekiq process) now reports each run as event `perform.sidekiq` with the same payload as an ActiveJob run: SQL, dependencies, memory, queue wait from `enqueued_at` (float seconds or Sidekiq 8's integer milliseconds), and the exception when the run raised — which is re-raised untouched. ActiveJob jobs that Sidekiq runs are skipped by the middleware and reported by `perform.active_job` as before, so no run is reported twice.
+- **A job still running when Sidekiq shuts down is no longer reported as failed.** When its shutdown timeout runs out, Sidekiq raises `Sidekiq::Shutdown` into the jobs still running and pushes them back onto the queue, to run again after the restart. `perform.active_job` (and the new Sidekiq middleware) reported each of those as a failed run with a `Sidekiq::Shutdown` error, on every deploy that caught a long job. A run whose exception is `Sidekiq::Shutdown`, or was raised while handling one, is now not reported at all; its rerun is.
+- **Job arguments that look like a secret or an e-mail address are sent as `[FILTERED]`.** A hash argument is filtered by its keys, but a positional one has no key, so `UserMailer.welcome("ana@example.com")` or `SyncJob.perform_later(api_token)` sent the value as it was. A string argument is now hidden when it holds an e-mail address, or looks like a key, a token, a JWT, a password hash or a URL with credentials: the same test SQL values and outgoing URLs go through. Other strings (ids, names, states) are sent as before. This covers the native Sidekiq jobs above, whose arguments are all positional, and ActiveJob arguments alike.
+
+### Known limitations
+- An ActiveJob performed inline (`perform_now`) inside a native Sidekiq job starts and stops the per-job tracking on its own, so the outer run is reported without the HTTP, cache and view data recorded before and during the inner one. The same is true of any job performed inline inside another.
+
+## [0.3.0] - 2026-12-18
+
+### Changed
+- **Requests, jobs, errors and heartbeats are sent to a new endpoint, `/apm/v2/metrics`.** The body the gem sends and the answer it gets back are the same as with `/apm/v1/metrics`, so nothing in the app's configuration changes. What differs is the work DeadBro does before it answers:
+  - It finds the application, its environments and the account's limits in a cache, instead of looking them up in its database on every upload.
+  - It queues the body as it arrived, instead of parsing it into request params, copying it and serializing it again.
+
+  An upload is answered sooner, so the gem's two upload threads get through their queue faster and drop fewer payloads under load. In DeadBro's own tests, an upload with 200 SQL queries was answered about ten times faster, with no database query.
+- Settings changed in the dashboard reach the gem as before, with the next answer after the change. In rare cases, such as a change saved while DeadBro is reloading the application, they can take up to a minute.
+- The monitor's stats still go to `/apm/v1/monitor`. Older gems keep sending to `/apm/v1/metrics`, which is unchanged.
+- With `ruby_dev` or `STAGING_ENDPOINT`, the gem sends to that server's `/apm/v2/metrics`, so that server needs a DeadBro version that has the endpoint.
 
 ## [0.2.44] - 2026-12-16
 

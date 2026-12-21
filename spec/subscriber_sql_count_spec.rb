@@ -11,7 +11,7 @@ RSpec.describe DeadBro::Subscriber, "sql_count" do
 
   let(:stub_client) do
     client = instance_double(DeadBro::Client)
-    allow(client).to receive(:post_metric) { |**kwargs| captured_payloads << kwargs }
+    allow(client).to receive(:post_metric) { |**kwargs| captured_payloads << built(kwargs) }
     allow(client).to receive(:post_heartbeat)
     client
   end

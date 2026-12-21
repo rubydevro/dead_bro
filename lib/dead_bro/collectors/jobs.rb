@@ -11,6 +11,11 @@ module DeadBro
     # It encapsulates queue backend detection (Sidekiq, SolidQueue, etc.)
     # and enriches the payload with optional database, process, and system
     # statistics.
+    #
+    # The backends that keep their jobs in the database are read over the
+    # connection with_connection hands out, which goes back to the pool
+    # afterwards. ActiveRecord::Base.connection, inside the block too, would
+    # keep it for the monitor's thread, which naps between ticks.
     module Jobs
       module_function
 
@@ -191,38 +196,39 @@ module DeadBro
         stats = {total_queued: 0, total_busy: 0, queues: {}}
 
         begin
-          conn = ActiveRecord::Base.connection
-          return stats unless conn.respond_to?(:table_exists?) && conn.table_exists?("solid_queue_jobs")
+          ActiveRecord::Base.connection_pool.with_connection do |conn|
+            return stats unless conn.respond_to?(:table_exists?) && conn.table_exists?("solid_queue_jobs")
 
-          # queued jobs
-          result = conn.execute("SELECT queue_name, COUNT(*) as count FROM solid_queue_jobs WHERE finished_at IS NULL GROUP BY queue_name")
-          parse_query_result(result).each do |row|
-            queue_name = (row["queue_name"] || row[:queue_name] || "default").to_s
-            count = (row["count"] || row[:count] || 0).to_i
-            stats[:queues][queue_name] = {queued: count, busy: 0, scheduled: 0, retries: 0}
-            stats[:total_queued] += count
-          end
+            # queued jobs
+            result = conn.execute("SELECT queue_name, COUNT(*) as count FROM solid_queue_jobs WHERE finished_at IS NULL GROUP BY queue_name")
+            parse_query_result(result).each do |row|
+              queue_name = (row["queue_name"] || row[:queue_name] || "default").to_s
+              count = (row["count"] || row[:count] || 0).to_i
+              stats[:queues][queue_name] = {queued: count, busy: 0, scheduled: 0, retries: 0}
+              stats[:total_queued] += count
+            end
 
-          # busy jobs
-          result = conn.execute("SELECT queue_name, COUNT(*) as count FROM solid_queue_jobs WHERE finished_at IS NULL AND claimed_at IS NOT NULL GROUP BY queue_name")
-          parse_query_result(result).each do |row|
-            queue_name = (row["queue_name"] || row[:queue_name] || "default").to_s
-            count = (row["count"] || row[:count] || 0).to_i
-            stats[:queues][queue_name] ||= {queued: 0, busy: 0, scheduled: 0, retries: 0}
-            stats[:queues][queue_name][:busy] = count
-            stats[:total_busy] += count
-          end
+            # busy jobs
+            result = conn.execute("SELECT queue_name, COUNT(*) as count FROM solid_queue_jobs WHERE finished_at IS NULL AND claimed_at IS NOT NULL GROUP BY queue_name")
+            parse_query_result(result).each do |row|
+              queue_name = (row["queue_name"] || row[:queue_name] || "default").to_s
+              count = (row["count"] || row[:count] || 0).to_i
+              stats[:queues][queue_name] ||= {queued: 0, busy: 0, scheduled: 0, retries: 0}
+              stats[:queues][queue_name][:busy] = count
+              stats[:total_busy] += count
+            end
 
-          # scheduled jobs
-          result = conn.execute("SELECT COUNT(*) as count FROM solid_queue_jobs WHERE scheduled_at > NOW()")
-          scheduled_count = parse_query_result(result).first
-          stats[:total_scheduled] = (scheduled_count&.dig("count") || scheduled_count&.dig(:count) || 0).to_i
+            # scheduled jobs
+            result = conn.execute("SELECT COUNT(*) as count FROM solid_queue_jobs WHERE scheduled_at > NOW()")
+            scheduled_count = parse_query_result(result).first
+            stats[:total_scheduled] = (scheduled_count&.dig("count") || scheduled_count&.dig(:count) || 0).to_i
 
-          # failed jobs
-          if conn.table_exists?("solid_queue_failed_jobs")
-            result = conn.execute("SELECT COUNT(*) as count FROM solid_queue_failed_jobs")
-            failed_count = parse_query_result(result).first
-            stats[:total_failed] = (failed_count&.dig("count") || failed_count&.dig(:count) || 0).to_i
+            # failed jobs
+            if conn.table_exists?("solid_queue_failed_jobs")
+              result = conn.execute("SELECT COUNT(*) as count FROM solid_queue_failed_jobs")
+              failed_count = parse_query_result(result).first
+              stats[:total_failed] = (failed_count&.dig("count") || failed_count&.dig(:count) || 0).to_i
+            end
           end
         rescue => e
           stats[:error_class] = e.class.name
@@ -246,21 +252,23 @@ module DeadBro
         stats = {total_queued: 0, total_busy: 0, queues: {}}
 
         begin
-          return stats unless ActiveRecord::Base.connection.table_exists?("delayed_jobs")
+          ActiveRecord::Base.connection_pool.with_connection do |conn|
+            return stats unless conn.table_exists?("delayed_jobs")
 
-          # queued jobs
-          queued = Delayed::Job.where("locked_at IS NULL AND attempts < max_attempts").count
-          stats[:total_queued] = queued
-          stats[:queues]["default"] = {queued: queued, busy: 0, scheduled: 0, retries: 0}
+            # queued jobs
+            queued = Delayed::Job.where("locked_at IS NULL AND attempts < max_attempts").count
+            stats[:total_queued] = queued
+            stats[:queues]["default"] = {queued: queued, busy: 0, scheduled: 0, retries: 0}
 
-          # busy jobs
-          busy = Delayed::Job.where("locked_at IS NOT NULL AND locked_by IS NOT NULL").count
-          stats[:total_busy] = busy
-          stats[:queues]["default"][:busy] = busy
+            # busy jobs
+            busy = Delayed::Job.where("locked_at IS NOT NULL AND locked_by IS NOT NULL").count
+            stats[:total_busy] = busy
+            stats[:queues]["default"][:busy] = busy
 
-          # failed jobs
-          failed = Delayed::Job.where("attempts >= max_attempts").count
-          stats[:total_failed] = failed
+            # failed jobs
+            failed = Delayed::Job.where("attempts >= max_attempts").count
+            stats[:total_failed] = failed
+          end
         rescue => e
           stats[:error_class] = e.class.name
           stats[:error_message] = e.message.to_s[0, 500]
@@ -284,37 +292,38 @@ module DeadBro
         stats = {total_queued: 0, total_busy: 0, queues: {}}
 
         begin
-          conn = ActiveRecord::Base.connection
-          return stats unless conn.respond_to?(:table_exists?) && conn.table_exists?("good_jobs")
+          ActiveRecord::Base.connection_pool.with_connection do |conn|
+            return stats unless conn.respond_to?(:table_exists?) && conn.table_exists?("good_jobs")
 
-          # queued
-          result = conn.execute("SELECT queue_name, COUNT(*) as count FROM good_jobs WHERE finished_at IS NULL GROUP BY queue_name")
-          parse_query_result(result).each do |row|
-            queue_name = (row["queue_name"] || row[:queue_name] || "default").to_s
-            count = (row["count"] || row[:count] || 0).to_i
-            stats[:queues][queue_name] = {queued: count, busy: 0, scheduled: 0, retries: 0}
-            stats[:total_queued] += count
+            # queued
+            result = conn.execute("SELECT queue_name, COUNT(*) as count FROM good_jobs WHERE finished_at IS NULL GROUP BY queue_name")
+            parse_query_result(result).each do |row|
+              queue_name = (row["queue_name"] || row[:queue_name] || "default").to_s
+              count = (row["count"] || row[:count] || 0).to_i
+              stats[:queues][queue_name] = {queued: count, busy: 0, scheduled: 0, retries: 0}
+              stats[:total_queued] += count
+            end
+
+            # busy
+            result = conn.execute("SELECT queue_name, COUNT(*) as count FROM good_jobs WHERE finished_at IS NULL AND performed_at IS NOT NULL GROUP BY queue_name")
+            parse_query_result(result).each do |row|
+              queue_name = (row["queue_name"] || row[:queue_name] || "default").to_s
+              count = (row["count"] || row[:count] || 0).to_i
+              stats[:queues][queue_name] ||= {queued: 0, busy: 0, scheduled: 0, retries: 0}
+              stats[:queues][queue_name][:busy] = count
+              stats[:total_busy] += count
+            end
+
+            # scheduled
+            result = conn.execute("SELECT COUNT(*) as count FROM good_jobs WHERE scheduled_at > NOW()")
+            scheduled_count = parse_query_result(result).first
+            stats[:total_scheduled] = (scheduled_count&.dig("count") || scheduled_count&.dig(:count) || 0).to_i
+
+            # failed
+            result = conn.execute("SELECT COUNT(*) as count FROM good_jobs WHERE finished_at IS NOT NULL AND error IS NOT NULL")
+            failed_count = parse_query_result(result).first
+            stats[:total_failed] = (failed_count&.dig("count") || failed_count&.dig(:count) || 0).to_i
           end
-
-          # busy
-          result = conn.execute("SELECT queue_name, COUNT(*) as count FROM good_jobs WHERE finished_at IS NULL AND performed_at IS NOT NULL GROUP BY queue_name")
-          parse_query_result(result).each do |row|
-            queue_name = (row["queue_name"] || row[:queue_name] || "default").to_s
-            count = (row["count"] || row[:count] || 0).to_i
-            stats[:queues][queue_name] ||= {queued: 0, busy: 0, scheduled: 0, retries: 0}
-            stats[:queues][queue_name][:busy] = count
-            stats[:total_busy] += count
-          end
-
-          # scheduled
-          result = conn.execute("SELECT COUNT(*) as count FROM good_jobs WHERE scheduled_at > NOW()")
-          scheduled_count = parse_query_result(result).first
-          stats[:total_scheduled] = (scheduled_count&.dig("count") || scheduled_count&.dig(:count) || 0).to_i
-
-          # failed
-          result = conn.execute("SELECT COUNT(*) as count FROM good_jobs WHERE finished_at IS NOT NULL AND error IS NOT NULL")
-          failed_count = parse_query_result(result).first
-          stats[:total_failed] = (failed_count&.dig("count") || failed_count&.dig(:count) || 0).to_i
         rescue => e
           stats[:error_class] = e.class.name
           stats[:error_message] = e.message.to_s[0, 500]

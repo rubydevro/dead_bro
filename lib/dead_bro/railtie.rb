@@ -80,6 +80,10 @@ if defined?(Rails) && defined?(Rails::Railtie)
             DeadBro::JobSubscriber.subscribe!(client: shared_client)
           end
 
+          # Native Sidekiq::Job classes, which never go through ActiveJob.
+          require "dead_bro/sidekiq_server_middleware"
+          DeadBro::SidekiqServerMiddleware.install!
+
           # Always start the monitor thread. It wakes every 60s but collects
           # and posts only when the client would send the stats (an API key,
           # monitor_enabled on), so the backend can toggle monitoring on/off

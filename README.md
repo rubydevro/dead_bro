@@ -1,6 +1,6 @@
-# DeadBro (Beta Version)
+# DeadBro
 
-Minimal APM for Rails apps. Automatically measures each controller action's total time, tracks SQL queries, monitors view rendering performance, tracks memory usage and detects leaks, monitors background jobs, and posts metrics to DeadBro.
+The Rails agent for [DeadBro](https://www.deadbro.com): APM, error tracking and logs for Rails apps. It automatically measures each controller action's total time, tracks SQL queries, monitors view rendering performance, tracks memory usage and detects leaks, monitors background jobs, and posts metrics to DeadBro.
 
 **Current versions:** almost everything (sampling, exclusions, SQL EXPLAIN, memory toggles, control-plane collectors, enable/disable, and more) is configured in the [DeadBro](https://www.deadbro.com) web app. The API returns those settings on successful requests and the gem applies them in memory—no need to mirror them in Ruby unless you want optional code-based overrides.
 
@@ -8,15 +8,10 @@ To use the gem you need a free account with [DeadBro - Rails APM](https://www.de
 
 ## Installation
 
-Add to your Gemfile:
-
-```ruby
-gem "dead_bro", git: "https://github.com/rubydevro/dead_bro.git"
-```
-
-Then run the install generator to create the initializer:
+Add the gem and run the install generator:
 
 ```sh
+bundle add dead_bro
 bin/rails generate dead_bro:install
 ```
 
@@ -146,11 +141,23 @@ DeadBro automatically tracks view rendering performance for each request. This i
 - **Slow view detection**: Identification of the slowest rendering views
 - **Frequency analysis**: Most frequently rendered views
 
+### ViewComponent
+
+Each [ViewComponent](https://viewcomponent.org) render is tracked too, with type `component` and the component's class name as its identifier (`Admin::TableRowComponent`), in view timing and as a `view` span in the request trace. ViewComponent only sends its render events when `config.view_component.instrumentation_enabled` is on, which it isn't by default, so DeadBro turns its instrumentation on at boot when the app hasn't. It works with ViewComponent 3 and 4. To leave ViewComponent as it is, set:
+
+```ruby
+DeadBro.configure do |config|
+  config.view_components_enabled = false
+end
+```
+
+Components are then timed only if the app turns on ViewComponent's instrumentation itself.
+
 ## Request Trace (span tree)
 
 Each web request carries its span tree as `spans`, which DeadBro shows as a nested Request Trace with each span's total and self time:
 
-- **Spans**: every middleware of the Rails middleware stack and the router it ends in, the controller action, view renders (layouts, templates, partials, collections), `DeadBro.watch` blocks, the block a `Rails.cache.fetch` miss runs, and SQL queries. Each has an `id`, the `parent_id` of the span it ran inside (`nil` at the top) and a `kind` (`middleware`, `endpoint`, `action`, `view`, `watch`, `cache`, `sql`).
+- **Spans**: every middleware of the Rails middleware stack and the router it ends in, the controller action, view renders (layouts, templates, partials, collections, ViewComponent components), `DeadBro.watch` blocks, the block a `Rails.cache.fetch` miss runs, and SQL queries. Each has an `id`, the `parent_id` of the span it ran inside (`nil` at the top) and a `kind` (`middleware`, `endpoint`, `action`, `view`, `watch`, `cache`, `sql`).
 - **Repeated calls**: calls with the same name under the same parent share one span with a `count`. A partial rendered 50 times from one template is one span; the query it runs each time is one span under it. `Rails.cache.fetch` blocks whose keys differ only in their digits share one span, named by the key with each run of digits as `?`.
 - **Times**: `total_ms` is the calls' summed duration, nested spans included; `start_ms` and `end_ms` are the first call's start and the last call's end, as offsets from the request's tracking start like every `start_offset_ms` (middleware that runs before DeadBro's own has negative offsets).
 - **Other events**: cache, Redis, HTTP, Elasticsearch and transaction events stay in their own lists and carry the `parent_id` of the span they ran in. The cache event of a `Rails.cache.fetch` block and `DeadBro.watch` events carry the `span_id` of their span, and SQL spans refer to their `sql_queries` entry by `ref`.
@@ -199,7 +206,7 @@ DeadBro automatically tracks ActiveJob background jobs when ActiveJob is availab
 A request or job is sent with the log lines written while it ran:
 
 - The lines written through `DeadBro.logger` (`DeadBro.logger.info("...")`, and `debug`, `warn`, `error`, `fatal`), which also writes them to the app's log.
-- The lines written through `Rails.logger`, when "Send Rails log lines" is on in the app's settings (`rails_logs_enabled`, off by default). Requires `dead_bro` ≥ 0.2.45.
+- The lines written through `Rails.logger`, when "Send Rails log lines" is on in the app's settings (`rails_logs_enabled`, off by default). Requires `dead_bro` ≥ 0.3.5.
 
 With the setting on, the gem extends `Rails.logger` and records each line logged on the thread of a tracked request or job. While it is off, `Rails.logger` is not touched.
 
@@ -212,7 +219,7 @@ With the setting on, the gem extends `Rails.logger` and records each line logged
 
 The first `max_logs_to_send` lines (100 by default) of a request or job are sent, counting both kinds together.
 
-A request is also sent with its `request_id`: the id Rails gives it (`ActionDispatch::RequestId`), which is the `X-Request-Id` header it came in with or a generated one. Requires `dead_bro` ≥ 0.2.45.
+A request is also sent with its `request_id`: the id Rails gives it (`ActionDispatch::RequestId`), which is the `X-Request-Id` header it came in with or a generated one. Requires `dead_bro` ≥ 0.3.5.
 
 ## Control Plane Metrics (Queues, DB, Process, System)
 
@@ -323,6 +330,17 @@ The control plane job sends a single JSON payload roughly shaped like:
 
 Not all fields will be present in all environments; unsupported or unavailable metrics may be `null` or omitted, and any hard failures are captured in `error_class` / `error_message` fields per section.
 
+## Dropped Payloads
+
+The gem uploads from background threads with a bounded queue and never blocks the app to do it, so a payload can be dropped before it reaches DeadBro. Each process counts what it drops, by cause:
+
+- `queue_full` - the upload queue was full.
+- `unserializable` - the payload could not be serialized to JSON.
+- `stuck_upload` - the upload was stopped along with the worker thread that was stuck on it.
+
+The monitor thread reports the counts to DeadBro once a minute with a heartbeat: only what was dropped since its last report, and nothing while there is nothing new. It does so whether or not the monitor is on in the app's settings. A report that gets no answer is sent again with the same id, so it is counted once. DeadBro shows a warning on the application's Dashboard.
+
+`DeadBro.client.dropped_payloads` returns the counts of the current process since it started.
 
 ## One-Off Analysis with `DeadBro.analyze`
 
@@ -396,3 +414,7 @@ To install this gem onto your local machine, run `bundle exec rake install`. To 
 ## Contributing
 
 Bug reports and pull requests are welcome on GitHub at https://github.com/rubydevro/dead_bro.
+
+## License
+
+The gem is available as open source under the terms of the [MIT License](LICENSE.txt).

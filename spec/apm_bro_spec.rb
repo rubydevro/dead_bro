@@ -295,7 +295,7 @@ RSpec.describe DeadBro do
 
       # Mock HTTP request
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "localhost", port: 3100, scheme: "http", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "localhost", port: 3100, scheme: "http", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -304,7 +304,7 @@ RSpec.describe DeadBro do
       allow(http_double).to receive(:request).and_return(double("Response", code: "202"))
 
       # Should use dev endpoint
-      expect(URI).to receive(:parse).with("http://localhost:3100/apm/v1/metrics")
+      expect(URI).to receive(:parse).with("http://localhost:3100/apm/v2/metrics")
 
       client.post_metric(event_name: "test", payload: {})
     end
@@ -345,7 +345,7 @@ RSpec.describe DeadBro do
 
     it "handles HTTP request failures" do
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -361,7 +361,7 @@ RSpec.describe DeadBro do
       config.settings_received_at = Time.utc(2025, 6, 1, 10, 30, 45)
       captured_request = nil
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -387,7 +387,7 @@ RSpec.describe DeadBro do
 
     it "applies remote settings from a successful JSON response body" do
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -413,7 +413,7 @@ RSpec.describe DeadBro do
     it "records last_heartbeat_at only after a successful heartbeat response" do
       config.enabled = false
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -436,7 +436,7 @@ RSpec.describe DeadBro do
 
     it "does not set last_heartbeat_at when the heartbeat response is not successful" do
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -459,7 +459,7 @@ RSpec.describe DeadBro do
 
     it "arms skip_until until ~10 minutes after HTTP 507" do
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -485,7 +485,7 @@ RSpec.describe DeadBro do
       config.skip_until = Time.utc(2025, 9, 1, 13, 0, 0)
 
       http_double = double("Net::HTTP")
-      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v1/metrics")
+      uri_double = double("URI", host: "example.com", port: 443, scheme: "https", request_uri: "/apm/v2/metrics")
       allow(URI).to receive(:parse).and_return(uri_double)
       allow(Net::HTTP).to receive(:new).and_return(http_double)
       allow(http_double).to receive(:use_ssl=)
@@ -688,6 +688,33 @@ RSpec.describe DeadBro do
 
       logger.clear
       expect(logger.logs.length).to eq(0)
+    end
+
+    it "leaves the logs an earlier request handed to its payload as they were" do
+      logger.info("Shipment 7 dispatched")
+      handed_over = logger.logs
+
+      logger.clear
+      logger.info("Shipment 8 dispatched")
+
+      expect(handed_over.map { |l| l[:msg] }).to eq(["Shipment 7 dispatched"])
+    end
+
+    it "allocates no buffer until something is logged" do
+      logger.clear
+
+      expect(logger.logs).to be_frozen.and be_empty
+    end
+
+    it "hands out a copy, so lines logged later don't reach a payload that took the logs" do
+      logger.clear
+      logger.info("Card for order 7 declined")
+      handed_over = logger.logs
+
+      logger.info("Order 7 marked unpaid")
+
+      expect(handed_over.map { |l| l[:msg] }).to eq(["Card for order 7 declined"])
+      expect(logger.logs.size).to eq(2)
     end
 
     it "includes timestamps in logs" do
@@ -1037,6 +1064,15 @@ RSpec.describe DeadBro do
     it "includes context keyword args under :context" do
       DeadBro.track(StandardError.new("fail"), user_id: 42, plan: "pro")
       expect(captured_calls.first[:payload][:context]).to eq({user_id: 42, plan: "pro"})
+    end
+
+    it "copies the context, so a change the app makes after tracking doesn't reach the payload" do
+      order = {id: 7, status: "pending"}
+      DeadBro.track(StandardError.new("card declined"), order: order)
+
+      order[:status] = "paid"
+
+      expect(captured_calls.first[:payload][:context]).to eq({order: {id: 7, status: "pending"}})
     end
 
     it "omits :context key when no context is given" do

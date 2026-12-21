@@ -403,6 +403,17 @@ module DeadBro
       end
     end
 
+    # A ViewComponent render: a view span named after the component class.
+    class ComponentListener
+      def start(_name, _id, payload)
+        SpanTracker.enter_view(DeadBro::ViewRenderingSubscriber.component_identifier(payload), "component")
+      end
+
+      def finish(_name, _id, _payload)
+        SpanTracker.leave_view
+      end
+    end
+
     # start_processing.action_controller fires right before
     # process_action.action_controller starts: the action span opens here and
     # Subscriber closes it.
@@ -434,6 +445,9 @@ module DeadBro
 
       VIEW_EVENTS.each do |event_name, type|
         ActiveSupport::Notifications.subscribe(event_name, ViewListener.new(type))
+      end
+      DeadBro::ViewRenderingSubscriber::RENDER_COMPONENT_EVENTS.each do |event_name|
+        ActiveSupport::Notifications.subscribe(event_name, ComponentListener.new)
       end
       ActiveSupport::Notifications.subscribe("start_processing.action_controller", ActionListener.new)
       ActiveSupport::Notifications.subscribe(CACHE_GENERATE_EVENT, CacheGenerateListener.new)
@@ -633,6 +647,9 @@ module DeadBro
         (ctx.pending ||= []) << [client, event_name, payload, action_name]
       else
         ctx&.finalize(action_name)
+        # The payload is encoded later, on a dispatcher worker, and what the
+        # request still runs after its action can add to the tree until then.
+        payload[:spans] = payload[:spans].map(&:dup) if ctx&.tracking? && payload[:spans]
         client.post_metric(event_name: event_name, payload: payload, force: true)
       end
     end
@@ -644,6 +661,7 @@ module DeadBro
       ctx.pending = nil
       pending.each do |client, event_name, payload, action_name|
         ctx.finalize(action_name)
+        payload.refresh_logs if payload.respond_to?(:refresh_logs)
         client.post_metric(event_name: event_name, payload: payload, force: true)
       end
     end

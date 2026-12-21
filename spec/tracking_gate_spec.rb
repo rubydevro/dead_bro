@@ -15,7 +15,7 @@ RSpec.describe "Deciding at the start whether a request or job is sent" do
   let(:posted) { [] }
   let(:client) do
     instance_double(DeadBro::Client).tap do |double|
-      allow(double).to receive(:post_metric) { |**kwargs| posted << kwargs }
+      allow(double).to receive(:post_metric) { |**kwargs| posted << built(kwargs) }
       allow(double).to receive(:post_heartbeat)
     end
   end

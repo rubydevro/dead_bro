@@ -10,14 +10,15 @@ RSpec.describe DeadBro::SpanTracker do
   let(:posted) { [] }
   let(:client) do
     instance_double(DeadBro::Client).tap do |double|
-      allow(double).to receive(:post_metric) { |**kwargs| posted << kwargs }
+      allow(double).to receive(:post_metric) { |**kwargs| posted << built(kwargs) }
       allow(double).to receive(:post_heartbeat)
     end
   end
 
   def events
     [DeadBro::Subscriber::EVENT_NAME, "start_processing.action_controller", DeadBro::SqlSubscriber::SQL_EVENT_NAME] +
-      described_class::VIEW_EVENTS.keys + DeadBro::CacheSubscriber::EVENTS
+      described_class::VIEW_EVENTS.keys + DeadBro::ViewRenderingSubscriber::RENDER_COMPONENT_EVENTS +
+      DeadBro::CacheSubscriber::EVENTS
   end
 
   def reset_thread
@@ -103,6 +104,27 @@ RSpec.describe DeadBro::SpanTracker do
     payload[:spans].each_with_object({}) { |node, by_name| by_name[node[:name] || "sql:#{node[:ref]}"] = node }
   end
 
+  it "records ViewComponent renders as view spans named after the component" do
+    app = rails_stack(router do
+      render(:template, "admin/base/index.html.erb") do
+        2.times do |i|
+          ActiveSupport::Notifications.instrument("render.view_component", name: "Admin::Index::TableRowComponent", identifier: "/srv/app/app/components/admin/index/table_row_component.rb") do
+            sql("SELECT * FROM posts WHERE id = #{i}")
+          end
+        end
+      end
+    end)
+
+    app.call({})
+
+    nodes = spans_of(posted.first[:payload])
+    template = nodes.fetch("admin/base/index.html.erb")
+    component = nodes.fetch("Admin::Index::TableRowComponent")
+
+    expect(component).to include(kind: "view", type: "component", count: 2, parent_id: template[:id])
+    expect(posted.first[:payload][:spans].select { |node| node[:kind] == "sql" }.map { |node| node[:parent_id] }.uniq).to eq([component[:id]])
+  end
+
   it "nests the action, views and queries and folds repeated calls on a path into one node" do
     app = rails_stack(router do
       sql("SELECT * FROM posts")
@@ -180,6 +202,15 @@ RSpec.describe DeadBro::SpanTracker do
     expect(outer[:start_ms]).to be < 0 # outside the tracking window, which starts in SqlTrackingMiddleware
     expect(outer[:end_ms]).to be >= action[:end_ms]
     expect(outer[:total_ms]).to be >= action[:total_ms]
+  end
+
+  it "sends the tree as it was when the action ended, whatever the request runs before the worker encodes it" do
+    late_fetch = -> { fetch_miss("visits") {} }
+    app = DeadBro::SqlTrackingMiddleware.new(middleware(router { sql("SELECT * FROM posts") }, after: late_fetch))
+
+    app.call({})
+
+    expect(posted.first[:payload][:spans].map { |node| node[:kind] }).to eq(%w[action sql])
   end
 
   it "sends the error payload once the exception has left the middleware chain" do
