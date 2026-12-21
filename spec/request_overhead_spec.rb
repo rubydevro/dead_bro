@@ -146,7 +146,7 @@ RSpec.describe "DeadBro's cost on the request thread" do
       view_events view_performance memory_events memory_performance allocation_phases
       rack_duration_ms queue_duration_ms db_connection_wait_ms db_connection_checkouts gc_pressure
       ar_instantiation_count cpu_time_ms watch_events logs controller action format method path
-      status started_at duration_ms host request_host rails_env process_kind params user_agent user_id
+      status started_at duration_ms host request_host request_id rails_env process_kind params user_agent user_id
     ])
     expect(posted.first["payload"]["gc_stats"].keys).to match_array(%w[count heap_allocated_pages heap_sorted_pages heap_live_slots total_allocated_objects])
   end

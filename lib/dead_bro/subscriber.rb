@@ -8,7 +8,7 @@ module DeadBro
   class Subscriber
     EVENT_NAME = "process_action.action_controller"
     # The notification fields build_payload reads (see capture_request).
-    PAYLOAD_KEYS = %i[controller action format method path status params view_runtime db_runtime request_id cache_hits cache_misses exception exception_object].freeze
+    PAYLOAD_KEYS = %i[controller action format method path status params view_runtime db_runtime cache_hits cache_misses exception exception_object].freeze
 
     def self.subscribe!(client: Client.new)
       # A request drawn as a super sample stays one when its type needs one.
@@ -109,13 +109,21 @@ module DeadBro
       :db_connection_wait_ms, :db_connection_checkouts, :gc_start, :gc_end, :heap_live_slots,
       :ar_instantiation_count, :cpu_time_ms, :view_aggregates, :watch_events, :allocation_phases,
       :memory_usage, :memory_events, :memory_performance, :memory_frame, :memory_end_time,
-      :http_events, :user_agent, :request_host, :user_id, :logs,
+      :http_events, :user_agent, :request_host, :request_id, :user_id, :logs,
       :filtered_path, :spans, :spans_dropped, :super_sample
     ) do
       # Called by the dispatcher worker (Client#post_metric). The limits of a
       # super sample go by the thread, so the worker takes them on for it.
       def to_payload
         DeadBro::SuperSample.building(super_sample) { Subscriber.build_payload(self) }
+      end
+
+      # Called on the request thread when a payload held for the middleware
+      # chain is sent (SpanTracker.flush): the lines logged since the capture,
+      # such as Rails' "Completed 200 OK", are sent too. Recording has stopped
+      # by then, so the worker gets a list nothing adds to.
+      def refresh_logs
+        self.logs = DeadBro.logger.logs
       end
     end
 
@@ -215,6 +223,7 @@ module DeadBro
       capture.http_events = DeadBro::EventBuffer.stop(:dead_bro_http_events)
       capture.user_agent = safe_user_agent(data)
       capture.request_host = raw_request_host(data)
+      capture.request_id = safe_request_id(data)
       capture.user_id = extract_user_id(data)
       capture.logs = DeadBro.logger.logs
       capture_path(capture, data[:request])
@@ -299,7 +308,7 @@ module DeadBro
           gc_count: gc_stats[:count],
           heap_pages: gc_stats[:heap_allocated_pages],
           object_count: gc_stats[:heap_live_slots],
-          request_id: data[:request_id],
+          request_id: capture.request_id,
           controller: data[:controller],
           action: data[:action]
         })
@@ -366,6 +375,7 @@ module DeadBro
           rails_env: DeadBro.env,
           host: DeadBro.safe_hostname,
           request_host: normalize_request_host(capture.request_host),
+          request_id: capture.request_id,
           process_kind: DeadBro.process_kind,
           params: safe_params(data),
           user_agent: capture.user_agent,
@@ -393,6 +403,7 @@ module DeadBro
         duration_ms: duration_ms,
         host: DeadBro.safe_hostname,
         request_host: normalize_request_host(capture.request_host),
+        request_id: capture.request_id,
         rails_env: DeadBro.env,
         process_kind: DeadBro.process_kind,
         params: safe_params(data),
@@ -686,6 +697,26 @@ module DeadBro
     # which is the machine's OS hostname. Lets one app that answers on several
     # domains be sliced by domain in the dashboard. Port and userinfo are dropped;
     # value is lowercased so "Example.com" and "example.com" aren't two rows.
+    # The id Rails gave the request (ActionDispatch::RequestId): the
+    # X-Request-Id header it came in with, or one Rails generated. The response
+    # carries it in the same header and, with config.log_tags, so do the
+    # request's log lines. nil when the app runs without that middleware.
+    def self.safe_request_id(data)
+      request = data[:request]
+      raw =
+        if request.respond_to?(:request_id)
+          request.request_id
+        elsif data[:headers].respond_to?(:[])
+          # Rails 6.0 doesn't pass the request.
+          data[:headers]["action_dispatch.request_id"]
+        end
+
+      id = sanitize_string(raw)
+      id.empty? ? nil : id[0, 255]
+    rescue
+      nil
+    end
+
     def self.safe_request_host(data)
       normalize_request_host(raw_request_host(data))
     end

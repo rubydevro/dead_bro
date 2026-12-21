@@ -661,6 +661,7 @@ module DeadBro
       ctx.pending = nil
       pending.each do |client, event_name, payload, action_name|
         ctx.finalize(action_name)
+        payload.refresh_logs if payload.respond_to?(:refresh_logs)
         client.post_metric(event_name: event_name, payload: payload, force: true)
       end
     end

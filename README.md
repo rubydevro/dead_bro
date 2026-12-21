@@ -201,6 +201,26 @@ DeadBro automatically tracks ActiveJob background jobs when ActiveJob is availab
 - `message` - Exception message (for failed jobs)
 - `backtrace` - Exception backtrace (for failed jobs)
 
+## Logs
+
+A request or job is sent with the log lines written while it ran:
+
+- The lines written through `DeadBro.logger` (`DeadBro.logger.info("...")`, and `debug`, `warn`, `error`, `fatal`), which also writes them to the app's log.
+- The lines written through `Rails.logger`, when "Send Rails log lines" is on in the app's settings (`rails_logs_enabled`, off by default). Requires `dead_bro` ≥ 0.3.5.
+
+With the setting on, the gem extends `Rails.logger` and records each line logged on the thread of a tracked request or job. While it is off, `Rails.logger` is not touched.
+
+- A line under the logger's level isn't recorded, `Rails.logger.silence` included.
+- Log lines aren't filtered. Job arguments, params the app's `filter_parameters` doesn't name and, at debug level, SQL with its values are sent as the line has them. A line is recorded before the app's log formatter runs, so text the formatter masks is sent, and so is a line it drops.
+- A line is sent as it was passed to `Rails.logger`, without color codes and cut at 1,000 characters. A logged exception is sent as its message and class, a Hash or Array as Ruby shows it, any other object as its class name.
+- The tags of a tagged logger are not part of the line. With Rails' `BroadcastLogger`, a line written through what `Rails.logger.tagged("...")` returns when it gets no block is not recorded.
+- Recording starts when the request reaches DeadBro's middleware, which is after Rails has logged `Started GET ...`, and for a job when it starts performing. The line Rails logs when the action has completed is sent unless `config.middleware_spans_enabled` is `false`.
+- `Rails.logger` has to be a Ruby `Logger` (`ActiveSupport::Logger` is one) or Rails' `BroadcastLogger`. Any other logger is left alone, and only the lines written through `DeadBro.logger` are sent.
+
+The first `max_logs_to_send` lines (100 by default) of a request or job are sent, counting both kinds together.
+
+A request is also sent with its `request_id`: the id Rails gives it (`ActionDispatch::RequestId`), which is the `X-Request-Id` header it came in with or a generated one. Requires `dead_bro` ≥ 0.3.5.
+
 ## Control Plane Metrics (Queues, DB, Process, System)
 
 DeadBro includes a lightweight **control plane metrics** job that runs periodically (by default once per minute via `DeadBro::JobQueueMonitor`) and sends a single JSON payload summarizing:

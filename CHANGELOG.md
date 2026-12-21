@@ -1,3 +1,11 @@
+## [0.3.5] - 2026-12-21
+
+### Added
+- **The lines an app writes through `Rails.logger` can be sent with its requests and jobs.** Until now only the lines written through `DeadBro.logger` were. With "Send Rails log lines" on in the app's settings (`rails_logs_enabled`, off by default), the gem extends `Rails.logger` and records each line logged on the thread of a tracked request or job. It records at the logger's own level. A line is sent unfiltered, as it was passed to `Rails.logger` before the app's log formatter runs, without color codes and a long one cut. It counts toward `max_logs_to_send` like the lines written through `DeadBro.logger`. While the setting is off, `Rails.logger` is not touched. A `Rails.logger` that is neither a Ruby `Logger` nor Rails' `BroadcastLogger` is left alone.
+
+### Fixed
+- **A request was sent without its `request_id`.** The gem read it from the `process_action.action_controller` payload, which has no such key, so only the errors `ErrorMiddleware` reports carried one. Requests, and the errors their actions raise, are now sent with the id Rails gave the request (`ActionDispatch::RequestId`): the `X-Request-Id` header it came in with, or a generated one.
+
 ## [0.3.4] - 2026-12-21
 
 ### Added

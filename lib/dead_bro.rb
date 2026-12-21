@@ -32,6 +32,7 @@ module DeadBro
   autoload :Monitor, "dead_bro/monitor"
   autoload :MemoryDetails, "dead_bro/memory_details"
   autoload :Logger, "dead_bro/logger"
+  autoload :RailsLogs, "dead_bro/rails_logs"
   autoload :WatchTracker, "dead_bro/watch_tracker"
   autoload :SpanTracker, "dead_bro/span_tracker"
   autoload :SuperSample, "dead_bro/super_sample"

@@ -38,7 +38,8 @@ module DeadBro
     attr_accessor :memory_tracking_enabled, :allocation_tracking_enabled, :allocation_sample_rate,
       :sample_rate, :slow_query_threshold_ms, :watch_enabled,
       :monitor_enabled, :enable_db_stats, :enable_process_stats, :enable_system_stats,
-      :max_sql_queries_to_send, :max_logs_to_send, :report_routing_errors
+      :max_sql_queries_to_send, :max_logs_to_send, :report_routing_errors,
+      :rails_logs_enabled
 
     # Readers for exclusion lists. Writers are defined below so we can compile
     # and cache the regex form once, instead of rebuilding it per request.
@@ -94,7 +95,7 @@ module DeadBro
       watch_enabled excluded_controllers excluded_jobs exclusive_controllers exclusive_jobs
       monitor_enabled enable_db_stats enable_process_stats enable_system_stats
       sample_rates_by_type report_routing_errors middleware_spans_enabled
-      super_samples_by_type
+      super_samples_by_type rails_logs_enabled
     ].freeze
 
     def initialize
@@ -147,6 +148,9 @@ module DeadBro
       # the middleware stack, not in a controller. ErrorMiddleware sends those
       # only when this is on.
       @report_routing_errors = false
+      # The lines the app writes through Rails.logger during a request or job
+      # are sent with its sample only when this is on (see DeadBro::RailsLogs).
+      @rails_logs_enabled = false
 
       @settings_received_at = nil
       @skip_until = nil
@@ -234,7 +238,7 @@ module DeadBro
             @remote_middleware_spans_enabled = !!value
           when "enabled", "memory_tracking_enabled", "allocation_tracking_enabled", "watch_enabled",
                "monitor_enabled", "enable_db_stats", "enable_process_stats", "enable_system_stats",
-               "report_routing_errors"
+               "report_routing_errors", "rails_logs_enabled"
             send(:"#{k}=", !!value)
           when "excluded_controllers", "excluded_jobs", "exclusive_controllers", "exclusive_jobs"
             send(:"#{k}=", Array(value).map(&:to_s))

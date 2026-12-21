@@ -93,6 +93,7 @@ module DeadBro
         # Never raise into the job. report_job drains its own failures; this
         # covers reading the job before report_job is reached.
         drain_job_tracking
+        stop_rails_logs
         DeadBro::SuperSample.finish_job
       end
     rescue
@@ -312,7 +313,16 @@ module DeadBro
       # no Rack middleware to reset thread-locals afterwards, so drain here.
       drain_job_tracking
     ensure
+      stop_rails_logs
       DeadBro::SuperSample.finish_job
+    end
+
+    # A job run inside a tracked request leaves the request's recording on.
+    def self.stop_rails_logs
+      return if defined?(DeadBro::SqlTrackingMiddleware) && Thread.current[DeadBro::SqlTrackingMiddleware::TRACKED_KEY]
+
+      DeadBro::RailsLogs.stop
+    rescue *DeadBro::CONTAINED_ERRORS
     end
 
     # The decision start_job_decision made for the job a thread is running.
