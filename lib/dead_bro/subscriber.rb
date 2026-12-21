@@ -13,6 +13,10 @@ module DeadBro
     def self.subscribe!(client: Client.new)
       # A request drawn as a super sample stays one when its type needs one.
       ActiveSupport::Notifications.subscribe("start_processing.action_controller", DeadBro::SuperSample::RequestListener.new)
+      # Then whether the request is sent at all (see decide_request). After the
+      # super sample listener, which it reads, and before SpanTracker's, so a
+      # request that isn't sent opens no action span.
+      ActiveSupport::Notifications.subscribe("start_processing.action_controller", StartListener.new)
 
       ActiveSupport::Notifications.subscribe(EVENT_NAME) do |name, started, finished, _unique_id, data|
         # It stays one until this block is left (see ensure), so what is built
@@ -36,6 +40,25 @@ module DeadBro
           next
         end
 
+        has_error = data[:exception] || data[:exception_object]
+
+        # What decide_request made of this request when its action started:
+        # :sampled, :sampled_out or :excluded, or nil when it made nothing (no
+        # SqlTrackingMiddleware in front of the action), in which case it is
+        # decided below.
+        decision = Thread.current[DECISION_KEY]
+        # Its tracking was stopped then: an excluded request sends nothing, a
+        # sampled-out one only its error.
+        next if decision == :excluded
+        if decision == :sampled_out
+          next unless has_error && DeadBro.configuration.tracking_enabled?
+
+          request_type_key = "#{data[:controller]}##{data[:action]}"
+          DeadBro::SpanTracker.post(client, error_event_name(data), capture_untracked_request(started, finished, data), request_type_key)
+          next
+        end
+        decided = decision == :sampled
+
         # When disabled remotely, fire a heartbeat at most once per minute so the gem
         # can detect when tracking has been re-enabled, then skip all tracking.
         unless DeadBro.configuration.enabled
@@ -56,11 +79,11 @@ module DeadBro
         controller_name = notification[:controller].to_s
         action_name = notification[:action].to_s
         begin
-          if DeadBro.configuration.excluded_controller?(controller_name, action_name)
+          if !decided && DeadBro.configuration.excluded_controller?(controller_name, action_name)
             drain_request_tracking
             next
           end
-          unless DeadBro.configuration.exclusive_controller?(controller_name, action_name)
+          unless decided || DeadBro.configuration.exclusive_controller?(controller_name, action_name)
             drain_request_tracking
             next
           end
@@ -69,11 +92,10 @@ module DeadBro
           next
         end
 
-        has_error = data[:exception] || data[:exception_object]
         request_type_key = "#{controller_name}##{action_name}"
         # Errors always ship regardless of sampling (this is what the docs promise),
         # and so does a super sample.
-        unless has_error || super_sample || DeadBro.configuration.should_sample?(request_type_key)
+        unless decided || has_error || super_sample || DeadBro.configuration.should_sample?(request_type_key)
           drain_request_tracking
           next
         end
@@ -96,8 +118,89 @@ module DeadBro
         # DeadBro::CONTAINED_ERRORS) — drop this request's metrics instead.
         drain_request_tracking
       ensure
+        Thread.current[DECISION_KEY] = nil
         DeadBro::SuperSample.finish_request
       end
+    end
+
+    # The decision decide_request made for the request the thread is serving.
+    DECISION_KEY = :dead_bro_request_decision
+
+    # start_processing.action_controller is the first point of a request where
+    # its controller and action are known: whether it is sent is decided there.
+    class StartListener
+      def start(_name, _id, payload)
+        Subscriber.decide_request(payload)
+      end
+
+      def finish(_name, _id, _payload)
+      end
+    end
+
+    # Decides, before the action runs, whether the request is sent: excluded
+    # (excluded_controllers / exclusive_controllers), sampled (its sample rate,
+    # or a super sample) or sampled out. A request that isn't sent stops all of
+    # its tracking here, so no SQL, EXPLAIN, view, cache, memory, GC or span
+    # data is recorded for the rest of it. A sampled-out request that raises
+    # still sends its error, without that data (see capture_untracked_request).
+    #
+    # Only for a request SqlTrackingMiddleware started tracking: anywhere else
+    # (the exceptions app Rails dispatches to once the middleware has
+    # returned, or no middleware at all) it is decided when the action
+    # finishes, as it always was.
+    def self.decide_request(payload)
+      return unless Thread.current[DeadBro::SqlTrackingMiddleware::TRACKED_KEY]
+
+      config = DeadBro.configuration
+      controller_name = payload[:controller].to_s
+      action_name = payload[:action].to_s
+      decision = if config.excluded_controller?(controller_name, action_name) || !config.exclusive_controller?(controller_name, action_name)
+        :excluded
+      elsif DeadBro::SuperSample.request? || config.should_sample?("#{controller_name}##{action_name}")
+        :sampled
+      else
+        :sampled_out
+      end
+      Thread.current[DECISION_KEY] = decision
+      return if decision == :sampled
+
+      drain_request_tracking
+      DeadBro::SpanTracker.stop_request
+      DeadBro::RailsLogs.stop
+    rescue *DeadBro::CONTAINED_ERRORS
+      # Decided when the action finishes instead.
+      Thread.current[DECISION_KEY] = nil
+    end
+
+    # The capture of a sampled-out request that raised: its tracking stopped
+    # when it was sampled out, so it has the request and the error but no SQL,
+    # spans, views, cache, memory or GC data.
+    def self.capture_untracked_request(started, finished, data)
+      capture = RequestCapture.new
+      capture.data = data.slice(*PAYLOAD_KEYS)
+      capture.started = started
+      capture.duration_ms = ((finished - started) * 1000.0).round(2)
+      rack_start = Thread.current[DeadBro::TRACKING_START_TIME_KEY]
+      capture.rack_duration_ms = rack_start ? [(started - rack_start) * 1000.0, 0].max.round(2) : nil
+      capture.queue_duration_ms = Thread.current[:dead_bro_queue_duration_ms]
+      capture.sql_aggregates = DeadBro::SqlSubscriber::NO_AGGREGATES
+      capture.transaction_events = DeadBro::SqlSubscriber::NO_TXN_EVENTS
+      capture.cache_events = DeadBro::EventBuffer::NONE
+      capture.redis_events = DeadBro::EventBuffer::NONE
+      capture.elasticsearch_events = DeadBro::EventBuffer::NONE
+      capture.http_events = DeadBro::EventBuffer::NONE
+      capture.watch_events = []
+      capture.allocation_phases = {}
+      capture.memory_usage = memory_usage_mb
+      capture.gc_end = DeadBro::GcTracker.snapshot
+      capture.heap_live_slots = live_slots
+      capture.user_agent = safe_user_agent(data)
+      capture.request_host = raw_request_host(data)
+      capture.request_id = safe_request_id(data)
+      capture.user_id = extract_user_id(data)
+      capture.logs = DeadBro.logger.logs
+      capture_path(capture, data[:request])
+      capture
     end
 
     # What a sampled request leaves for the dispatcher: what the trackers

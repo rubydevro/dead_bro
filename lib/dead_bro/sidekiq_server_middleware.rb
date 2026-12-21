@@ -24,9 +24,9 @@ module DeadBro
       return yield if job["wrapped"]
 
       # The same decision as an ActiveJob run's (JobSubscriber.start_job_decision):
-      # while the gem is disabled or backing off, nothing is tracked for the job.
+      # nothing is tracked for a job that isn't sent.
       started = Time.now
-      if DeadBro::JobSubscriber.start_job_decision(job)
+      if DeadBro::JobSubscriber.start_job_decision(job, job["class"])
         DeadBro::JobSubscriber.start_job_tracking(job["class"].to_s)
       end
 
