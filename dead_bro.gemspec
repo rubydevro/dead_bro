@@ -11,6 +11,7 @@ Gem::Specification.new do |spec|
   spec.summary = "Minimal APM for Rails apps."
   spec.description = "Gem used by DeadBro - Rails APM to track performance metrics of Rails apps."
   spec.homepage = "https://www.deadbro.com"
+  spec.license = "MIT"
   spec.required_ruby_version = ">= 2.7.0"
 
   spec.metadata["homepage_uri"] = "https://www.deadbro.com"
