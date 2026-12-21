@@ -1,6 +1,6 @@
-# DeadBro (Beta Version)
+# DeadBro
 
-Minimal APM for Rails apps. Automatically measures each controller action's total time, tracks SQL queries, monitors view rendering performance, tracks memory usage and detects leaks, monitors background jobs, and posts metrics to DeadBro.
+The Rails agent for [DeadBro](https://www.deadbro.com): APM, error tracking and logs for Rails apps. It automatically measures each controller action's total time, tracks SQL queries, monitors view rendering performance, tracks memory usage and detects leaks, monitors background jobs, and posts metrics to DeadBro.
 
 **Current versions:** almost everything (sampling, exclusions, SQL EXPLAIN, memory toggles, control-plane collectors, enable/disable, and more) is configured in the [DeadBro](https://www.deadbro.com) web app. The API returns those settings on successful requests and the gem applies them in memory—no need to mirror them in Ruby unless you want optional code-based overrides.
 
@@ -8,15 +8,10 @@ To use the gem you need a free account with [DeadBro - Rails APM](https://www.de
 
 ## Installation
 
-Add to your Gemfile:
-
-```ruby
-gem "dead_bro", git: "https://github.com/rubydevro/dead_bro.git"
-```
-
-Then run the install generator to create the initializer:
+Add the gem and run the install generator:
 
 ```sh
+bundle add dead_bro
 bin/rails generate dead_bro:install
 ```
 
