@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.3.4] - 2026-12-21
 
 ### Added
 - **ViewComponent renders are tracked.** The gem subscribes to `render.view_component` and `!render.view_component`. Each component is recorded in the request's views with type `component` and its class name as the identifier, as a `view` span in the request trace, and in the `view` allocation phase. At boot the gem turns on ViewComponent's instrumentation if the app hasn't. `config.view_components_enabled = false` leaves ViewComponent as it is.
