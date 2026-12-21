@@ -146,11 +146,23 @@ DeadBro automatically tracks view rendering performance for each request. This i
 - **Slow view detection**: Identification of the slowest rendering views
 - **Frequency analysis**: Most frequently rendered views
 
+### ViewComponent
+
+Each [ViewComponent](https://viewcomponent.org) render is tracked too, with type `component` and the component's class name as its identifier (`Admin::TableRowComponent`), in view timing and as a `view` span in the request trace. ViewComponent only sends its render events when `config.view_component.instrumentation_enabled` is on, which it isn't by default, so DeadBro turns its instrumentation on at boot when the app hasn't. It works with ViewComponent 3 and 4. To leave ViewComponent as it is, set:
+
+```ruby
+DeadBro.configure do |config|
+  config.view_components_enabled = false
+end
+```
+
+Components are then timed only if the app turns on ViewComponent's instrumentation itself.
+
 ## Request Trace (span tree)
 
 Each web request carries its span tree as `spans`, which DeadBro shows as a nested Request Trace with each span's total and self time:
 
-- **Spans**: every middleware of the Rails middleware stack and the router it ends in, the controller action, view renders (layouts, templates, partials, collections), `DeadBro.watch` blocks, the block a `Rails.cache.fetch` miss runs, and SQL queries. Each has an `id`, the `parent_id` of the span it ran inside (`nil` at the top) and a `kind` (`middleware`, `endpoint`, `action`, `view`, `watch`, `cache`, `sql`).
+- **Spans**: every middleware of the Rails middleware stack and the router it ends in, the controller action, view renders (layouts, templates, partials, collections, ViewComponent components), `DeadBro.watch` blocks, the block a `Rails.cache.fetch` miss runs, and SQL queries. Each has an `id`, the `parent_id` of the span it ran inside (`nil` at the top) and a `kind` (`middleware`, `endpoint`, `action`, `view`, `watch`, `cache`, `sql`).
 - **Repeated calls**: calls with the same name under the same parent share one span with a `count`. A partial rendered 50 times from one template is one span; the query it runs each time is one span under it. `Rails.cache.fetch` blocks whose keys differ only in their digits share one span, named by the key with each run of digits as `?`.
 - **Times**: `total_ms` is the calls' summed duration, nested spans included; `start_ms` and `end_ms` are the first call's start and the last call's end, as offsets from the request's tracking start like every `start_offset_ms` (middleware that runs before DeadBro's own has negative offsets).
 - **Other events**: cache, Redis, HTTP, Elasticsearch and transaction events stay in their own lists and carry the `parent_id` of the span they ran in. The cache event of a `Rails.cache.fetch` block and `DeadBro.watch` events carry the `span_id` of their span, and SQL spans refer to their `sql_queries` entry by `ref`.

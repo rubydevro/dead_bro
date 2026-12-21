@@ -17,7 +17,8 @@ RSpec.describe DeadBro::SpanTracker do
 
   def events
     [DeadBro::Subscriber::EVENT_NAME, "start_processing.action_controller", DeadBro::SqlSubscriber::SQL_EVENT_NAME] +
-      described_class::VIEW_EVENTS.keys + DeadBro::CacheSubscriber::EVENTS
+      described_class::VIEW_EVENTS.keys + DeadBro::ViewRenderingSubscriber::RENDER_COMPONENT_EVENTS +
+      DeadBro::CacheSubscriber::EVENTS
   end
 
   def reset_thread
@@ -101,6 +102,27 @@ RSpec.describe DeadBro::SpanTracker do
 
   def spans_of(payload)
     payload[:spans].each_with_object({}) { |node, by_name| by_name[node[:name] || "sql:#{node[:ref]}"] = node }
+  end
+
+  it "records ViewComponent renders as view spans named after the component" do
+    app = rails_stack(router do
+      render(:template, "admin/base/index.html.erb") do
+        2.times do |i|
+          ActiveSupport::Notifications.instrument("render.view_component", name: "Admin::Index::TableRowComponent", identifier: "/srv/app/app/components/admin/index/table_row_component.rb") do
+            sql("SELECT * FROM posts WHERE id = #{i}")
+          end
+        end
+      end
+    end)
+
+    app.call({})
+
+    nodes = spans_of(posted.first[:payload])
+    template = nodes.fetch("admin/base/index.html.erb")
+    component = nodes.fetch("Admin::Index::TableRowComponent")
+
+    expect(component).to include(kind: "view", type: "component", count: 2, parent_id: template[:id])
+    expect(posted.first[:payload][:spans].select { |node| node[:kind] == "sql" }.map { |node| node[:parent_id] }.uniq).to eq([component[:id]])
   end
 
   it "nests the action, views and queries and folds repeated calls on a path into one node" do

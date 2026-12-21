@@ -30,6 +30,8 @@ module DeadBro
       "render_partial.action_view" => :view,
       "render_collection.action_view" => :view,
       "render_layout.action_view" => :view,
+      "render.view_component" => :view,
+      "!render.view_component" => :view,
       "request.elasticsearch" => :elasticsearch,
       "request.elastic_transport" => :elasticsearch
     }.freeze

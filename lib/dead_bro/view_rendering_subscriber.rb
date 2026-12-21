@@ -7,6 +7,10 @@ module DeadBro
     RENDER_TEMPLATE_EVENT  = "render_template.action_view"
     RENDER_PARTIAL_EVENT   = "render_partial.action_view"
     RENDER_COLLECTION_EVENT = "render_collection.action_view"
+    # ViewComponent's render_in event. ViewComponent 3 sends it as
+    # "!render.view_component" unless the app sets
+    # use_deprecated_instrumentation_name = false; 4 sends only the plain name.
+    RENDER_COMPONENT_EVENTS = %w[render.view_component !render.view_component].freeze
 
     THREAD_LOCAL_KEY            = :dead_bro_view_events
     THREAD_LOCAL_AGGREGATES_KEY = :dead_bro_view_aggregates
@@ -42,7 +46,46 @@ module DeadBro
                        start_offset_ms: tracking_start ? ((started - tracking_start) * 1000.0).round(2) : nil)
       rescue *DeadBro::CONTAINED_ERRORS
       end
+
+      RENDER_COMPONENT_EVENTS.each do |event_name|
+        ActiveSupport::Notifications.subscribe(event_name) do |_name, started, finished, _uid, data|
+          tracking_start = Thread.current[DeadBro::TRACKING_START_TIME_KEY]
+          add_view_event(type: "component", identifier: component_identifier(data),
+                         duration_ms: ((finished - started) * 1000.0).round(2),
+                         rendered_at: Time.now.utc.to_i,
+                         start_offset_ms: tracking_start ? ((started - tracking_start) * 1000.0).round(2) : nil)
+        rescue *DeadBro::CONTAINED_ERRORS
+        end
+      end
+
+      instrument_view_components!
     rescue
+    end
+
+    # ViewComponent sends its render events only when
+    # config.view_component.instrumentation_enabled is on, which it isn't by
+    # default. With config.view_components_enabled (the default), this turns
+    # them on the way ViewComponent's own engine does, if the app hasn't:
+    # prepending Instrumentation to Base, and in ViewComponent 4 also setting
+    # Instrumentation.enabled, without which its render_in skips the event.
+    def self.instrument_view_components!
+      return unless DeadBro.configuration.view_components_enabled
+      return unless defined?(::ViewComponent::Base) && defined?(::ViewComponent::Instrumentation)
+
+      instrumentation = ::ViewComponent::Instrumentation
+      instrumentation.enabled = true if instrumentation.respond_to?(:enabled=)
+      ::ViewComponent::Base.prepend(instrumentation) unless ::ViewComponent::Base.ancestors.include?(instrumentation)
+    rescue
+      # Never raise from instrumentation install
+    end
+
+    # The component's class name ("Admin::Index::TableRowComponent"), or its
+    # source path when the payload has none.
+    def self.component_identifier(data)
+      name = data[:name]
+      return name if name.is_a?(String) && !name.empty?
+
+      safe_identifier(data[:identifier])
     end
 
     def self.start_request_tracking
