@@ -14,7 +14,9 @@ module DeadBro
       # Decided once, before anything is recorded: a request that can't be
       # sent (the gem disabled, as when tracking is turned off for the app in
       # the dashboard, or backing off) starts no tracking, so no SQL, memory
-      # or GC data is recorded and Subscriber builds no payload for it.
+      # or GC data is recorded and Subscriber builds no payload for it. Its
+      # sample rate is rolled once routing has picked its action (see
+      # Subscriber.decide_request), and a sampled-out request stops there.
       tracked = tracking_enabled?
       Thread.current[TRACKED_KEY] = tracked
       return @app.call(env) unless tracked
@@ -175,6 +177,8 @@ module DeadBro
       DeadBro::RailsLogs.stop
       Thread.current[:dead_bro_alloc_active] = nil
       Thread.current[TRACKED_KEY] = nil
+      # Also for a request whose action never finished (see Subscriber.decide_request).
+      Thread.current[DeadBro::Subscriber::DECISION_KEY] = nil if defined?(DeadBro::Subscriber)
       Thread.current[DeadBro::TRACKING_START_TIME_KEY] = nil
       # Also for a drawn request that never reached a controller action.
       DeadBro::SuperSample.finish_request

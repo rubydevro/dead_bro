@@ -32,11 +32,9 @@ module DeadBro
       ActiveSupport::Notifications.subscribe("perform_start.active_job") do |_name, _started, _finished, _unique_id, data|
         handled_errors.delete(data[:job].job_id) if data[:job]
 
-        # A job that can't be sent starts no tracking at all (see start_job_decision).
-        next unless start_job_decision(data[:job])
+        # A job that isn't sent starts no tracking at all (see start_job_decision).
+        next unless start_job_decision(data[:job], data[:job].class.name)
 
-        # Picks the jobs sent as super samples.
-        DeadBro::SuperSample.start_job(data[:job])
         start_gc_tracking
       rescue *DeadBro::CONTAINED_ERRORS
       end
@@ -113,7 +111,6 @@ module DeadBro
     # Everything the perform_start.active_job listeners arm once a job is
     # tracked, for job runners that don't emit it (SidekiqServerMiddleware).
     def self.start_job_tracking(job_class_name)
-      DeadBro::SuperSample.start_job_named(job_class_name)
       DeadBro::JobSqlTrackingMiddleware.start_tracking
       start_gc_tracking
     rescue *DeadBro::CONTAINED_ERRORS
@@ -156,16 +153,26 @@ module DeadBro
       # for its payload here isn't cut either.
       super_sample = DeadBro::SuperSample.job?
 
-      # Decided when the job started. false: the gem was disabled or backing
-      # off then, so nothing was started for this job and there is nothing to
+      # Decided when the job started (see start_job_decision). false: the gem
+      # was disabled or backing off then. :excluded and :sampled_out: the job
+      # isn't sent, though a sampled-out job that raises sends its error. For
+      # those three nothing was started for this job, so there is nothing to
       # build or release. nil: no perform_start was seen for this job (a
       # backend that doesn't emit it, or an outer job whose inline inner job
       # took the slot), so it is decided here, as it always was.
-      tracked = finish_job_decision(decision_key)
-      if tracked == false
+      decision = finish_job_decision(decision_key)
+      if decision == false
         heartbeat_if_not_tracking(client)
         return
       end
+      return if decision == :excluded
+      if decision == :sampled_out
+        report_untracked_job_error(client: client, event_name: event_name, job_class_name: job_class_name,
+          job_id: job_id, queue_name: queue_name, arguments: arguments, enqueued_at: enqueued_at,
+          started: started, finished: finished, exception: exception, error_handling: error_handling)
+        return
+      end
+      decided = decision == :sampled
 
       begin
         # Also catches tracking turned off while the job ran: its payload
@@ -182,12 +189,12 @@ module DeadBro
           return
         end
 
-        if DeadBro.configuration.excluded_job?(job_class_name)
+        if !decided && DeadBro.configuration.excluded_job?(job_class_name)
           drain_job_tracking
           return
         end
         # If exclusive_jobs is defined and not empty, only track matching jobs
-        unless DeadBro.configuration.exclusive_job?(job_class_name)
+        unless decided || DeadBro.configuration.exclusive_job?(job_class_name)
           drain_job_tracking
           return
         end
@@ -199,9 +206,10 @@ module DeadBro
       # Skip out via sampling before we build any payload — jobs can be chatty
       # enough that even the "cheap" stop/analyze work matters under load.
       # Errors always ship regardless of sampling, matching Subscriber's web path,
-      # and so does a super sample.
+      # and so does a super sample. Rolled when the job started, unless no
+      # perform_start was seen for it.
       job_type_key = "#{job_class_name}#perform"
-      unless has_error || super_sample || DeadBro.configuration.should_sample?(job_type_key)
+      unless decided || has_error || super_sample || DeadBro.configuration.should_sample?(job_type_key)
         drain_job_tracking
         return
       end
@@ -291,17 +299,7 @@ module DeadBro
       }.merge(dependency_events)
       payload[:super_sample] = true if super_sample
 
-      if has_error
-        payload[:exception_class] = exception.class.name
-        message = DeadBro::SuperSample.cut(exception.message.to_s, 1000)
-        backtrace = Array(exception.backtrace).first(DeadBro::SuperSample.limit(50))
-        payload[:message] = DeadBro::Sanitizer.string(message)
-        payload[:backtrace] = backtrace.map { |line| DeadBro::Sanitizer.string(line) }
-        payload[:fingerprint] = DeadBro::Subscriber.compute_error_fingerprint(exception)
-        payload[:cause_chain] = DeadBro::Subscriber.build_cause_chain(exception)
-        payload[:error] = true
-        payload[:error_handling] = error_handling if error_handling
-      end
+      add_error_fields(payload, exception, error_handling) if has_error
 
       # force: true — errors always ship, bypassing sampling by design; for
       # completions the sampling decision above already accounted for any
@@ -315,6 +313,53 @@ module DeadBro
     ensure
       stop_rails_logs
       DeadBro::SuperSample.finish_job
+    end
+
+    def self.add_error_fields(payload, exception, error_handling)
+      payload[:exception_class] = exception.class.name
+      message = DeadBro::SuperSample.cut(exception.message.to_s, 1000)
+      backtrace = Array(exception.backtrace).first(DeadBro::SuperSample.limit(50))
+      payload[:message] = DeadBro::Sanitizer.string(message)
+      payload[:backtrace] = backtrace.map { |line| DeadBro::Sanitizer.string(line) }
+      payload[:fingerprint] = DeadBro::Subscriber.compute_error_fingerprint(exception)
+      payload[:cause_chain] = DeadBro::Subscriber.build_cause_chain(exception)
+      payload[:error] = true
+      payload[:error_handling] = error_handling if error_handling
+    end
+
+    # A sampled-out job that raised: nothing was tracked for it (see
+    # start_job_decision), so its error is sent without SQL, dependency,
+    # memory or GC data. A completed run, or one cut short by a shutdown,
+    # sends nothing. Stops no tracker: the thread's tracking, if any, belongs
+    # to a request or job this one runs inside.
+    def self.report_untracked_job_error(client:, event_name:, job_class_name:, job_id:, queue_name:, arguments:,
+      enqueued_at:, started:, finished:, exception:, error_handling:)
+      return unless exception
+      return if interrupted_by_shutdown?(exception)
+      return unless DeadBro.configuration.tracking_enabled?
+
+      payload = {
+        job_class: job_class_name,
+        job_id: job_id,
+        queue_name: queue_name,
+        arguments: arguments.call,
+        started_at: started.utc.iso8601(3),
+        duration_ms: ((finished - started) * 1000.0).round(2),
+        queue_duration_ms: job_queue_duration_ms(enqueued_at, started),
+        status: "failed",
+        sql_count: 0,
+        sql_cached_count: 0,
+        sql_queries: [],
+        transaction_events: [],
+        rails_env: DeadBro.env,
+        host: DeadBro.safe_hostname,
+        process_kind: DeadBro.process_kind,
+        memory_usage: memory_usage_mb,
+        gc_stats: gc_stats,
+        logs: []
+      }
+      add_error_fields(payload, exception, error_handling)
+      client.post_metric(event_name: event_name, payload: payload, force: true)
     end
 
     # A job run inside a tracked request leaves the request's recording on.
@@ -336,22 +381,41 @@ module DeadBro
     # built. Both perform_start listeners ask (JobSqlTrackingMiddleware first);
     # the first one decides and the other gets the same answer.
     #
-    # Sampling is not part of it: a sampled-out job that raises is still sent,
-    # with the SQL that led up to the error, so its tracking has to run. It is
-    # rolled when the job finishes, before anything is built for its payload.
-    def self.start_job_decision(job)
+    # The same goes for a job that isn't sent anyway: one excluded
+    # (excluded_jobs / exclusive_jobs), or sampled out by its sample rate.
+    # Nothing is tracked for those either; a sampled-out job that raises sends
+    # its error without that data (see report_untracked_job_error). A super
+    # sample is drawn here too, and is always sent.
+    #
+    # Returns whether the job's tracking is started. The decision is kept for
+    # report_job: false (not tracked), :excluded, :sampled_out or :sampled.
+    def self.start_job_decision(job, job_class_name)
       decision = Thread.current[JOB_DECISION_KEY]
-      return decision[1] if decision && decision[0].equal?(job)
+      return decision[1] == :sampled if decision && decision[0].equal?(job)
 
-      tracked = DeadBro.configuration.tracking_enabled?
-      Thread.current[JOB_DECISION_KEY] = [job, tracked]
-      tracked
+      state = job_start_state(job_class_name.to_s)
+      Thread.current[JOB_DECISION_KEY] = [job, state]
+      state == :sampled
     rescue *DeadBro::CONTAINED_ERRORS
+      Thread.current[JOB_DECISION_KEY] = [job, false]
       false
     end
 
-    # The decision made when this job started, cleared for the next job: true,
-    # false, or nil when none was made for it.
+    def self.job_start_state(job_class_name)
+      config = DeadBro.configuration
+      return false unless config.tracking_enabled?
+      return :excluded if config.excluded_job?(job_class_name) || !config.exclusive_job?(job_class_name)
+
+      # Picks the jobs sent as super samples.
+      DeadBro::SuperSample.start_job_named(job_class_name)
+      return :sampled if DeadBro::SuperSample.job? || config.should_sample?("#{job_class_name}#perform")
+
+      :sampled_out
+    end
+    private_class_method :job_start_state
+
+    # The decision made when this job started, cleared for the next job:
+    # false, :excluded, :sampled_out, :sampled, or nil when none was made for it.
     def self.finish_job_decision(job)
       decision = Thread.current[JOB_DECISION_KEY]
       return nil unless decision && decision[0].equal?(job)

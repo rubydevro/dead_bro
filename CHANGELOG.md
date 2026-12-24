@@ -1,3 +1,9 @@
+## [0.3.6] - 2026-12-21
+
+### Changed
+- **A request or job that isn't sent stops being tracked as soon as it starts.** Its sample rate used to be rolled when it finished, so a sampled-out request or job recorded its SQL, spans, views, cache, Redis, HTTP, memory and GC data, and ran the EXPLAINs of its slow queries, only for all of it to be dropped. The rate, and `excluded_*` / `exclusive_*`, are now applied when the action starts (`start_processing.action_controller`, once routing has picked the controller and action) or when the job starts (`perform_start.active_job`, or the Sidekiq server middleware for a native Sidekiq job). A request or job that isn't sent records nothing from then on. Only a request's Rack middleware, before routing, is still recorded. A super sample is still always sent.
+- **An error from a sampled-out request or job is sent without the data that led up to it.** It still carries the exception, its backtrace and fingerprint, and the request's params or the job's arguments, but no SQL queries, spans, views, dependencies, memory or GC data. An error from an excluded request or job is not sent, as before.
+
 ## [0.3.5] - 2026-12-21
 
 ### Added

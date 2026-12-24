@@ -9,7 +9,9 @@ require "dead_bro/http_instrumentation"
 # can't be (the gem disabled, as when tracking is turned off for the app in the
 # dashboard, or backing off) starts no tracking and builds no payload: before,
 # a job built its whole payload, arguments sanitized and all, only for
-# Client#post_metric to drop it.
+# Client#post_metric to drop it. One that is excluded or sampled out stops its
+# tracking as soon as its action (or job) starts; a sampled-out one that fails
+# sends only its error.
 RSpec.describe "Deciding at the start whether a request or job is sent" do
   let(:config) { DeadBro.configuration }
   let(:posted) { [] }
@@ -58,6 +60,7 @@ RSpec.describe "Deciding at the start whether a request or job is sent" do
       DeadBro::WatchTracker::THREAD_LOCAL_ACTIVE_STACK_KEY, DeadBro::LightweightMemoryTracker::THREAD_LOCAL_KEY,
       DeadBro::GcTracker::THREAD_KEY, DeadBro::ArObjectTracker::THREAD_KEY,
       DeadBro::JobSubscriber::JOB_DECISION_KEY, DeadBro::SqlTrackingMiddleware::TRACKED_KEY,
+      DeadBro::Subscriber::DECISION_KEY,
       DeadBro::TRACKING_START_TIME_KEY].each { |key| Thread.current[key] = nil }
   end
 
@@ -223,26 +226,64 @@ RSpec.describe "Deciding at the start whether a request or job is sent" do
         expect(payload[:arguments].first).to eq("api_token" => "[FILTERED]", "id" => 1)
       end
 
-      it "sends a failing job that was sampled out, with the SQL that led up to the error" do
+      it "sends a failing job that was sampled out with its error only, as nothing was tracked for it" do
         config.sample_rate = 0
+        tracking_in_job = nil
 
         payload = perform(job) do
           2.times { sql }
+          tracking_in_job = DeadBro::SqlSubscriber.tracking_active?
           raise "import failed"
         end
 
+        expect(tracking_in_job).to be false
+        expect(posted.first[:force]).to be true
         expect(payload[:error]).to be true
         expect(payload[:status]).to eq("failed")
         expect(payload[:message]).to eq("import failed")
-        expect(payload[:sql_count]).to eq(2)
+        expect(payload[:fingerprint]).to be_a(String)
+        expect(payload[:arguments].first["account_id"]).to eq(7)
+        expect(payload[:sql_count]).to eq(0)
+        expect(payload[:sql_queries]).to eq([])
       end
 
-      it "builds nothing for a job that was sampled out and didn't fail" do
+      it "starts no tracking for a job that was sampled out, and builds nothing when it didn't fail" do
         config.sample_rate = 0
+        expect(DeadBro::SqlSubscriber).not_to receive(:start_request_tracking)
+        expect(DeadBro::GcTracker).not_to receive(:start_request_tracking)
+        expect(DeadBro::LightweightMemoryTracker).not_to receive(:start_request_tracking)
         expect(DeadBro::JobSubscriber).not_to receive(:job_arguments)
+        expect(DeadBro::JobSubscriber).not_to receive(:drain_job_tracking)
 
         expect(perform(job) { sql }).to be_nil
         expect(DeadBro::SqlSubscriber.tracking_active?).to be false
+        expect(Thread.current[DeadBro::JobSubscriber::JOB_DECISION_KEY]).to be_nil
+      end
+
+      it "rolls the sample rate once, when the job starts" do
+        config.sample_rate = 50
+        expect(config).to receive(:should_sample?).with("ImportJob#perform").once.and_return(true)
+
+        expect(perform(job) { sql }[:sql_count]).to eq(1)
+      end
+
+      it "starts no tracking for an excluded job, and doesn't send its error either" do
+        config.excluded_jobs = ["ImportJob"]
+        expect(DeadBro::SqlSubscriber).not_to receive(:start_request_tracking)
+
+        expect(perform(job) { raise "import failed" }).to be_nil
+      end
+
+      it "doesn't take the SQL tracking of the request a sampled-out job runs inside" do
+        config.sample_rates_by_type = {"ImportJob#perform" => 0}
+
+        payload = request do
+          sql
+          perform(job) { sql }
+          sql
+        end
+
+        expect(payload[:sql_count]).to eq(3)
       end
 
       it "sends a super sample whatever the sample rate" do
@@ -333,22 +374,80 @@ RSpec.describe "Deciding at the start whether a request or job is sent" do
         expect(payload[:memory_events]).to have_key(:memory_before)
       end
 
-      it "sends a failing request that was sampled out, with its SQL" do
+      it "sends a failing request that was sampled out with its error only, as its tracking stopped when its action started" do
         config.sample_rate = 0
+        tracking_in_action = nil
 
         payload = request do
           sql
+          tracking_in_action = DeadBro::SqlSubscriber.tracking_active?
           raise "boom"
         end
 
+        expect(tracking_in_action).to be false
+        expect(posted.first[:force]).to be true
         expect(payload[:error]).to be true
-        expect(payload[:sql_count]).to eq(1)
+        expect(payload[:controller]).to eq("OrdersController")
+        expect(payload[:sql_count]).to eq(0)
+        expect(payload[:sql_queries]).to eq([])
+        expect(payload[:spans]).to be_nil
       end
 
-      it "builds nothing for a request that was sampled out and didn't fail" do
+      it "stops tracking a sampled-out request when its action starts, and builds nothing when it didn't fail" do
         config.sample_rate = 0
+        expect(DeadBro::SqlSubscriber).not_to receive(:start_explain_background)
+        expect(DeadBro::Subscriber).not_to receive(:capture_request)
+        tracking_in_action = nil
+        span_tracking_in_action = nil
+
+        payload = request do
+          sql
+          tracking_in_action = DeadBro::SqlSubscriber.tracking_active?
+          span_tracking_in_action = !DeadBro::SpanTracker.tracking_context.nil?
+        end
+
+        expect(payload).to be_nil
+        expect(tracking_in_action).to be false
+        expect(span_tracking_in_action).to be false
+        expect(Thread.current[DeadBro::Subscriber::DECISION_KEY]).to be_nil
+      end
+
+      it "rolls the sample rate once, when the action starts" do
+        config.sample_rate = 50
+        expect(config).to receive(:should_sample?).with("OrdersController#index").once.and_return(true)
+
+        expect(request { sql }[:sql_count]).to eq(1)
+      end
+
+      it "applies a per-type sample rate when the action starts" do
+        config.sample_rates_by_type = {"OrdersController#index" => 0}
 
         expect(request { sql }).to be_nil
+        expect(request(controller: "OrdersController", action: "show") { sql }[:sql_count]).to eq(1)
+      end
+
+      it "stops tracking an excluded request when its action starts, and doesn't send its error either" do
+        config.excluded_controllers = ["OrdersController"]
+        tracking_in_action = nil
+
+        payload = request do
+          tracking_in_action = DeadBro::SqlSubscriber.tracking_active?
+          raise "boom"
+        end
+
+        expect(payload).to be_nil
+        expect(tracking_in_action).to be false
+      end
+
+      it "sends a super sample whatever the sample rate" do
+        config.sample_rate = 0
+        config.super_samples_by_type = {"OrdersController#index" => 1}
+        allow(DeadBro::SuperSample).to receive(:rand).with(1..100).and_return(1)
+
+        payload = request { sql }
+
+        expect(payload).to include(super_sample: true)
+        expect(payload[:sql_count]).to eq(1)
       end
     end
   end
